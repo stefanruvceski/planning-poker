@@ -37,8 +37,18 @@ from profiles p join auth.users u on u.id = p.user_id
 where p.brand_id is not null order by p.created_at;
 ```
 
-If anybody there is unknown, clear their `brand_id` and change that brand's
-`join_code`; everyone else keeps their access.
+If anybody there is unknown, clear their `brand_id` and change that brand's code;
+everyone else keeps their access. A team code is stored as a hash, so it can be
+replaced but not looked up:
+
+```sql
+select set_join_code('acme', 'the-code-you-share');   -- null turns guest access off
+```
+
+A database that ran the first version of `0004` still has the codes in plain text
+in `brands.join_code`. Nothing reads that column any more; once you have the codes
+written down somewhere safe, it can go:
+`alter table public.brands drop column join_code;`
 
 ## Tables
 
@@ -50,7 +60,7 @@ If anybody there is unknown, clear their `brand_id` and change that brand's
 | `seat_beats` | **off** | nobody | last sign of life per seat |
 | `seat_memory` | off | nobody | what a vacated seat was worth, for 12 hours |
 | `join_attempts` | off | nobody | wrong team codes in the last hour |
-| `brands` | off | own brand, without `join_code` | name, logo, teams |
+| `brands` | off | own brand, without the code | name, logo, teams |
 | `brand_members` | off | nobody | the invite list |
 | `profiles` | off | own row; `brand_id` is not writable | display name, avatar |
 

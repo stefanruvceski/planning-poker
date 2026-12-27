@@ -16,7 +16,7 @@
 
 -- Guard: running this again later would undo what newer migrations changed.
 do $$ begin
-  if exists (select 1 from information_schema.columns where table_schema = 'public' and table_name = 'brands' and column_name = 'join_code') then
+  if exists (select 1 from information_schema.columns where table_schema = 'public' and table_name = 'brands' and column_name in ('join_code', 'join_code_hash')) then
     raise exception '0002 has already been superseded by 0004: running it again would expose the team codes. Nothing was changed.';
   end if;
 end $$;

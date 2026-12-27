@@ -11,7 +11,8 @@
 --   * Anyone signed in could write profiles.brand_id and walk into any brand
 --     without its code. That column is no longer client-writable.
 --   * bootstrap_profile() ignored the guest binding, so a guest who typed the
---     right team code was sent back to the code screen.
+--     right team code was sent back to the code screen. (The final 0004 fixes it
+--     too; a database that ran its first version gets the fix here.)
 --   * A vote could be changed after the reveal, cast into another brand's room,
 --     or land in the wrong round.
 --   * Every heartbeat was streamed to every client (10 players = 500 messages a
@@ -76,6 +77,29 @@ create table if not exists public.join_attempts (
   at       timestamptz not null default now()
 );
 create index if not exists join_attempts_at on public.join_attempts (at);
+
+-- Team codes are kept as bcrypt hashes. The first version of 0004 stored them in
+-- plain text; hash those once, so every code already handed out keeps working.
+-- The old column is left alone, unread and unreadable - see the README for
+-- removing it.
+create extension if not exists pgcrypto with schema extensions;
+alter table public.profiles add column if not exists brand_id text references public.brands(id);
+do $$
+declare
+  v_columns text[] := array(select column_name::text from information_schema.columns
+                             where table_schema = 'public' and table_name = 'brands');
+begin
+  if not 'join_code_hash' = any (v_columns) then
+    alter table public.brands add column join_code_hash text;
+    if 'join_code' = any (v_columns) then
+      execute $sql$
+        update public.brands
+           set join_code_hash = extensions.crypt(trim(join_code), extensions.gen_salt('bf', 10))
+         where trim(join_code) <> ''
+      $sql$;
+    end if;
+  end if;
+end $$;
 
 alter table public.seat_beats    enable row level security;
 alter table public.seat_memory   enable row level security;
@@ -538,6 +562,19 @@ begin
   return public.current_brand();
 end $$;
 
+-- Set a brand's team code; null turns guest access off. Not callable by clients,
+-- run it in the SQL editor:
+--   select public.set_join_code('acme', 'the-code-you-share');
+create or replace function public.set_join_code(p_brand_id text, p_plain text) returns void
+language sql security definer set search_path = public, pg_temp as $$
+  update public.brands
+     set join_code_hash = case
+       when coalesce(trim(p_plain), '') = '' then null
+       else extensions.crypt(trim(p_plain), extensions.gen_salt('bf', 10))
+     end
+   where id = lower(trim(p_brand_id));
+$$;
+
 create or replace function public.join_with_code(p_brand_id text, p_code text) returns text
 language plpgsql security definer set search_path = public, pg_temp as $$
 declare
@@ -555,7 +592,8 @@ begin
   end if;
 
   select id into v_match from public.brands
-   where id = v_brand and join_code is not null and join_code = trim(p_code);
+   where id = v_brand and join_code_hash is not null
+     and join_code_hash = extensions.crypt(trim(p_code), join_code_hash);
   if v_match is null then
     insert into public.join_attempts (user_id, brand_id) values (v_me, v_brand);
     return null;
@@ -630,7 +668,8 @@ revoke execute on function
   public.reveal_room(text, integer), public.new_round(text, integer),
   public.set_timer(text, integer, integer), public.expire_timer(text, integer),
   public.award_chips(text, integer), public.revealed_votes(text), public.heartbeat(text),
-  public.room_head_counts(), public.bootstrap_profile(text, text), public.join_with_code(text, text)
+  public.room_head_counts(), public.bootstrap_profile(text, text), public.join_with_code(text, text),
+  public.set_join_code(text, text)
   from public, anon, authenticated;
 grant execute on function
   public.current_brand(), public.room_belongs(text, text),

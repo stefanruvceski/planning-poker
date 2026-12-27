@@ -118,4 +118,4 @@ Both `NEXT_PUBLIC_*` variables are already set in the Vercel project for product
 
 Vercel refuses to build a Next.js version with a known advisory, which is why the pin is on the latest maintained 15.x rather than the 15.1 line. Keep that in mind before downgrading.
 
-Git integration (auto-deploy on push) is **not** connected yet: the Vercel GitHub App needs access to the private repo, granted at https://github.com/apps/vercel/installations/new. Until then, deploys are manual via `vercel --prod`.
+Git integration is connected: a push to a branch builds a preview, a merge to `main` goes straight to production. Previews talk to the same database as production.

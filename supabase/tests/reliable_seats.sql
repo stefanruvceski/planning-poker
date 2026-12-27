@@ -27,7 +27,8 @@ exception when insufficient_privilege or check_violation or raise_exception then
 end $$;
 grant execute on all functions in schema pg_temp to authenticated;
 
-insert into public.brands (id, name, join_code) values ('t-red', 'Red', 'red-code'), ('t-blue', 'Blue', 'blue-code');
+insert into public.brands (id, name) values ('t-red', 'Red'), ('t-blue', 'Blue');
+select set_join_code('t-red', 'red-code');
 insert into auth.users (id, email, aud, role) values
   ('00000000-0000-0000-0000-00000000000a', 'ana@test.local', 'authenticated', 'authenticated'),
   ('00000000-0000-0000-0000-00000000000b', 'bob@test.local', 'authenticated', 'authenticated'),
@@ -60,7 +61,8 @@ select pg_temp.check_that('...not even by inserting the profile', pg_temp.refuse
 select pg_temp.check_that('a wrong code binds nothing', join_with_code('t-red', 'nope') is null and current_brand() is null);
 select pg_temp.check_that('the right code binds the guest', join_with_code(' T-Red ', 'red-code') = 't-red');
 select pg_temp.check_that('and login recognises the guest', bootstrap_profile('', '') = 't-red');
-select pg_temp.check_that('the team code is not readable', pg_temp.refused($$select join_code from brands$$));
+select pg_temp.check_that('the team code is not readable', pg_temp.refused($$select join_code_hash from brands$$));
+select pg_temp.check_that('...or changeable', pg_temp.refused($$select set_join_code('t-red', 'mine')$$));
 
 -- Votes.
 select pg_temp.act_as(:ana);
