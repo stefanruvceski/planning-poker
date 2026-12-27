@@ -1,3 +1,4 @@
+import { memo } from "react";
 import AppMark from "./AppMark";
 import type { Brand } from "@/lib/tenant";
 
@@ -7,7 +8,7 @@ import type { Brand } from "@/lib/tenant";
  * otherwise the generic poker-chip mark is engraved - a dark copy sunk in and a
  * light one nudged down a pixel so the edge catches the light.
  */
-export default function FeltEmblem({ brand }: { brand?: Brand }) {
+function FeltEmblem({ brand }: { brand?: Brand }) {
   if (brand?.logo_url) {
     const mask = { WebkitMaskImage: `url("${brand.logo_url}")`, maskImage: `url("${brand.logo_url}")` };
     // Two masked layers - a dark recess and a light lip nudged down - so the
@@ -29,3 +30,5 @@ export default function FeltEmblem({ brand }: { brand?: Brand }) {
     </div>
   );
 }
+
+export default memo(FeltEmblem);

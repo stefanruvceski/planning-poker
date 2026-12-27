@@ -5,13 +5,14 @@
   "scripts": {
     "dev": "next dev -p 3210",
     "build": "next build",
-    "start": "next start"
+    "start": "next start",
+    "test": "tsx --test tests/*.test.ts",
+    "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@dicebear/collection": "^9.2.2",
+    "@dicebear/bottts": "^9.4.3",
     "@dicebear/core": "^9.2.2",
     "@supabase/supabase-js": "^2.110.9",
-    "framer-motion": "^11.15.0",
     "next": "^15.5.22",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"

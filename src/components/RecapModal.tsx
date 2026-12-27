@@ -1,7 +1,9 @@
 "use client";
 
 import { useState } from "react";
-import type { RecapEntry } from "@/lib/useRoom";
+import { copyText } from "@/lib/copyText";
+import type { RecapEntry } from "@/lib/types";
+import Modal from "./Modal";
 
 interface Props {
   roomName: string;
@@ -14,8 +16,11 @@ interface Props {
 const votesLine = (distribution: [string, number][]) =>
   distribution.map(([value, n]) => `${n}×${value}`).join(", ");
 
+/** A story is free text; a "|" in it must not become a column. */
+const cell = (text: string) => text.trim().replace(/\s+/g, " ").replace(/[\\|<]/g, "\\$&");
+
 /** The recap as Markdown, ready to paste into a ticket or a doc. */
-function toMarkdown(roomName: string, entries: RecapEntry[]): string {
+export function toMarkdown(roomName: string, entries: RecapEntry[]): string {
   const date = new Date().toISOString().slice(0, 10);
   const head = `# ${roomName} — estimation recap\n\n_${entries.length} ${
     entries.length === 1 ? "story" : "stories"
@@ -25,8 +30,8 @@ function toMarkdown(roomName: string, entries: RecapEntry[]): string {
     "|---|-------|----------|-------|-----------|",
     ...entries.map(
       (e, i) =>
-        `| ${i + 1} | ${e.story.trim() || "_(untitled)_"} | ${e.estimate} | ${votesLine(
-          e.distribution
+        `| ${i + 1} | ${cell(e.story) || "_(untitled)_"} | ${cell(e.estimate)} | ${cell(
+          votesLine(e.distribution)
         )} | ${e.consensus ? "✓" : ""} |`
     ),
   ].join("\n");
@@ -39,23 +44,9 @@ export default function RecapModal({ roomName, entries, onClose, onClear }: Prop
   const markdown = toMarkdown(roomName, entries);
 
   const copy = async () => {
-    try {
-      if (navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(markdown);
-      } else {
-        const field = document.createElement("textarea");
-        field.value = markdown;
-        field.style.cssText = "position:fixed;top:0;opacity:0";
-        document.body.appendChild(field);
-        field.select();
-        document.execCommand("copy");
-        document.body.removeChild(field);
-      }
-      setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
-    } catch {
-      window.prompt("Copy the recap:", markdown);
-    }
+    if (!(await copyText(markdown, "Copy the recap:"))) return;
+    setCopied(true);
+    setTimeout(() => setCopied(false), 2000);
   };
 
   const download = () => {
@@ -69,14 +60,8 @@ export default function RecapModal({ roomName, entries, onClose, onClear }: Prop
   };
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
-      onClick={onClose}
-    >
-      <div
-        onClick={(e) => e.stopPropagation()}
-        className="flex max-h-[85vh] w-full max-w-lg flex-col rounded-2xl border border-white/10 bg-gradient-to-b from-[#252b38] to-[#151922] shadow-2xl"
-      >
+    <Modal label="Session recap" onClose={onClose} className="w-[calc(100vw-2rem)] max-w-lg overflow-hidden">
+      <div className="flex max-h-[85dvh] flex-col">
         <div className="flex items-center justify-between border-b border-white/10 px-5 py-4">
           <div>
             <h2 className="text-lg font-extrabold">Session recap</h2>
@@ -84,7 +69,7 @@ export default function RecapModal({ roomName, entries, onClose, onClear }: Prop
               {entries.length} {entries.length === 1 ? "story" : "stories"} estimated
             </p>
           </div>
-          <button onClick={onClose} className="text-2xl leading-none text-white/50 hover:text-white">
+          <button onClick={onClose} aria-label="Close" className="text-2xl leading-none text-white/50 hover:text-white">
             &times;
           </button>
         </div>
@@ -144,6 +129,6 @@ export default function RecapModal({ roomName, entries, onClose, onClear }: Prop
           </div>
         </div>
       </div>
-    </div>
+    </Modal>
   );
 }

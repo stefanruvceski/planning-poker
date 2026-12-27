@@ -1,39 +1,33 @@
-import type { Deck } from "@/config/decks";
-import { votingPlayers } from "./stats";
-import type { Player } from "./types";
+import { cardValue, type Deck } from "@/config/decks";
+import { mean } from "./stats";
+import type { Votes } from "./types";
 
-/** What a card is worth, or NaN if it is not an estimate at all. */
-const estimate = (deck: Deck, vote: string | null): number =>
-  vote === null ? NaN : deck.values?.[vote] ?? Number(vote);
+/** Two distances this close are the same distance (0.1 + 0.2 and friends). */
+const EPSILON = 1e-9;
 
 /**
  * Everyone who put a real estimate on the table antes one chip, so the pot is
- * simply how many people estimated. "?" and the coffee card are not estimates:
- * they neither pay in nor play for the pot.
- */
-export function contenders(players: Player[], deck: Deck) {
-  return votingPlayers(players)
-    .map((p) => ({ id: p.id, value: estimate(deck, p.vote) }))
-    .filter((c) => !Number.isNaN(c.value));
-}
-
-/**
- * The pot goes to the estimate closest to the average - several people if they
+ * simply how many people estimated; "?" and the coffee card neither pay in nor
+ * play. It goes to the estimate closest to the average - several people if they
  * are equally close, which is common on a small table.
  *
- * Every client runs this over the same votes at the same moment (once the round
- * has settled), so they all reach the same answer without another message on
- * the wire. Each client then only ever adjusts its own chip count.
+ * Every client runs this over the same revealed cards, so they all reach the
+ * same answer without another message on the wire. Each client then only ever
+ * adjusts its own chip count. Measured against the EXACT mean: rounding it first
+ * used to hand the pot to one of two equally close players.
  */
-export function settlePot(players: Player[], deck: Deck, average: number | null) {
-  const runners = contenders(players, deck);
+export function settlePot(votes: Votes | null, deck: Deck) {
+  const runners = Object.entries(votes ?? {})
+    .map(([id, card]) => ({ id, value: cardValue(deck, card) }))
+    .filter((c): c is { id: string; value: number } => c.value !== null);
+  const average = mean(runners.map((c) => c.value));
   if (average === null || runners.length < 2) return { pot: 0, winners: [] as string[], each: 0 };
 
-  const closest = Math.min(...runners.map((c) => Math.abs(c.value - average)));
-  const winners = runners.filter((c) => Math.abs(c.value - average) === closest).map((c) => c.id);
-  const pot = runners.length;
+  const off = (c: { value: number }) => Math.abs(c.value - average);
+  const closest = Math.min(...runners.map(off));
+  const winners = runners.filter((c) => off(c) - closest < EPSILON).map((c) => c.id);
 
   // Split ties evenly; a remainder just stays on the table rather than being
   // invented out of nowhere.
-  return { pot, winners, each: Math.max(1, Math.floor(pot / winners.length)) };
+  return { pot: runners.length, winners, each: Math.floor(runners.length / winners.length) };
 }

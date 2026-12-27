@@ -6,7 +6,14 @@
 -- just re-reads the truth when it reconnects.
 --
 -- Run this once against your Supabase project: paste it into the SQL editor
--- (Dashboard -> SQL) or `supabase db push`. It is idempotent - safe to re-run.
+-- (Dashboard -> SQL) or `supabase db push`. Once 0002 is in, do NOT run it again.
+
+-- Guard: running this again later would undo what newer migrations changed.
+do $$ begin
+  if to_regclass('public.brands') is not null then
+    raise exception '0001 has already been superseded by 0002: running it again would open every table to anyone. Nothing was changed.';
+  end if;
+end $$;
 
 -- 1. Rooms: the authoritative round state. One row per room, created lazily by
 --    whoever opens it first.

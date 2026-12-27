@@ -1,7 +1,5 @@
-"use client";
-
-import { motion } from "framer-motion";
-import type { Deck } from "@/config/decks";
+import { memo } from "react";
+import { isEstimate, type Deck } from "@/config/decks";
 
 /** Classic denominations, low to high. */
 const TONES = ["chip-white", "chip-red", "chip-green", "chip-black", "chip-purple"];
@@ -13,7 +11,7 @@ const TONES = ["chip-white", "chip-red", "chip-green", "chip-black", "chip-purpl
  */
 export function chipTone(deck: Deck, vote: string | null): string {
   if (!vote) return "chip-hidden";
-  const scale = deck.cards.filter((c) => !(deck.nonNumeric ?? []).includes(c));
+  const scale = deck.cards.filter(isEstimate);
   const rank = scale.indexOf(vote);
   // "?" and the coffee break are not on the scale, so they keep a plain chip.
   if (rank < 0) return "chip-hidden";
@@ -22,26 +20,17 @@ export function chipTone(deck: Deck, vote: string | null): string {
 
 interface Props {
   tone: string;
-  /** Where the stack sits right now, in table percentages. */
-  at: { x: number; y: number };
+  /** Where the stack sits right now, in table pixels. */
+  x: number;
+  y: number;
   /** Keeps neighbouring stacks from looking stamped out of the same mould. */
   jitter: number;
   faded: boolean;
 }
 
-export default function ChipStack({ tone, at, jitter, faded }: Props) {
+function ChipStack({ tone, x, y, jitter, faded }: Props) {
   return (
-    <motion.div
-      className="pointer-events-none absolute h-[30px] w-5 -translate-x-1/2 -translate-y-1/2"
-      initial={{ opacity: 0, scale: 0.7 }}
-      animate={{
-        left: `${at.x}%`,
-        top: `${at.y}%`,
-        opacity: faded ? 0 : 1,
-        scale: faded ? 0.6 : 1,
-      }}
-      transition={{ type: "spring", stiffness: 190, damping: 24 }}
-    >
+    <div className="chip-stack" style={{ transform: `translate(${x}px, ${y}px) scale(${faded ? 0.6 : 1})`, opacity: faded ? 0 : 1 }}>
       {[0, 1, 2].map((i) => (
         <div
           key={i}
@@ -49,6 +38,8 @@ export default function ChipStack({ tone, at, jitter, faded }: Props) {
           style={{ bottom: i * 5, transform: `translateX(${(i % 2 ? 1 : -1) * jitter}px)` }}
         />
       ))}
-    </motion.div>
+    </div>
   );
 }
+
+export default memo(ChipStack);

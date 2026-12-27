@@ -1,181 +1,198 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
-import { useParams, useRouter } from "next/navigation";
+import Link from "next/link";
+import { useParams, useRouter, useSearchParams } from "next/navigation";
+import { useCallback, useEffect, useRef, useState } from "react";
+import ConnectionNotice from "@/components/ConnectionNotice";
 import DebugPanel from "@/components/DebugPanel";
 import HandDeck from "@/components/HandDeck";
-import JoinModal from "@/components/JoinModal";
+import JoinModal, { type SeatChoice } from "@/components/JoinModal";
 import PokerTable from "@/components/PokerTable";
 import RecapModal from "@/components/RecapModal";
 import TopBar from "@/components/TopBar";
-import { cardHotkey, getDeck } from "@/config/decks";
-import { parseRoomId, roomLabel } from "@/config/room";
+import { cardHotkey, DEFAULT_DECK_ID, getDeck, isDeckId } from "@/config/decks";
+import { canonicalRoomId, parseRoomId, roomLabel } from "@/config/room";
 import { rememberRoom } from "@/lib/lastRoom";
+import { readJson, writeJson } from "@/lib/storage";
 import { useTenant } from "@/lib/tenant";
-import type { PlayerRole, RoomState } from "@/lib/types";
-import { useRoom, type Identity } from "@/lib/useRoom";
+import type { Identity } from "@/lib/types";
+import { useRoom } from "@/lib/useRoom";
+
+/** My seat at this table, for this tab: what a refresh sits me back down with. */
+const seatKey = (roomId: string) => `pp:${roomId}`;
 
 export default function RoomPage() {
   const params = useParams<{ roomId: string }>();
   const router = useRouter();
-  const roomId = params?.roomId ?? "";
-  const { brand, profile, session, updateProfile } = useTenant();
+  const { brand } = useTenant();
+  const typed = params?.roomId ?? "";
+  const roomId = canonicalRoomId(typed, brand.id);
 
-  // A room is brand-qualified. A link into another brand's room isn't ours to
-  // open - send them back to their own lobby.
-  const roomBrand = parseRoomId(roomId).brandId;
+  // One table, one address - whatever spelling the link came with.
   useEffect(() => {
-    if (roomBrand && roomBrand !== brand.id) router.replace("/");
-  }, [roomBrand, brand.id, router]);
-  const wrongBrand = roomBrand !== "" && roomBrand !== brand.id;
+    if (typed !== roomId) router.replace(`/room/${roomId}${window.location.search}`);
+  }, [typed, roomId, router]);
+
+  // A room is brand-qualified. A link into another brand's room isn't ours to open.
+  if (parseRoomId(roomId).brandId !== brand.id) {
+    return (
+      <main className="flex h-[100dvh] flex-col items-center justify-center gap-4 px-4 text-center">
+        <h1 className="text-lg font-extrabold">This table belongs to another team</h1>
+        <p className="max-w-sm text-sm text-white/60">
+          You&rsquo;re signed in to {brand.name}. Ask whoever sent the link for an invite, or pick one of your own tables.
+        </p>
+        <Link href="/" className="rounded-lg bg-gold px-5 py-2 font-extrabold text-black transition hover:brightness-110">
+          Go to the lobby
+        </Link>
+      </main>
+    );
+  }
+  // Keyed, so nothing of one table can linger at the next.
+  return <Table key={roomId} roomId={roomId} />;
+}
+
+function Table({ roomId }: { roomId: string }) {
+  const router = useRouter();
+  const { brand, profile, userId, updateProfile } = useTenant();
 
   const [me, setMe] = useState<Identity | null>(null);
-  const [ready, setReady] = useState(false); // sessionStorage read, avoids a modal flash
-  const [debug, setDebug] = useState(false);
-
-  useEffect(() => {
-    setDebug(new URLSearchParams(window.location.search).has("debug"));
-  }, []);
-
-  // The role (player/spectator) is chosen per room and kept for a refresh; the
-  // identity itself is the logged-in account, so a second tab is the same seat.
-  useEffect(() => {
-    const raw = sessionStorage.getItem(`pp:${roomId}`);
-    if (raw) setMe(JSON.parse(raw) as Identity);
-    setReady(true);
-  }, [roomId]);
-
-  useEffect(() => {
-    if (!wrongBrand) rememberRoom(roomId);
-  }, [roomId, wrongBrand]);
-
-  const { players, revealed, showResults, animateReveal, story, deckId, deadline, myVote, connected, canControl, facilitatorId, winnerIds, dbError, vote, reveal, reset, setStory, setDeck, startTimer, cancelTimer, recap, clearRecap } =
-    useRoom(roomId, me, brand.id);
-
-  const deck = getDeck(deckId);
-  const displayName = roomLabel(roomId);
+  const [ready, setReady] = useState(false); // storage read, avoids a modal flash
   const [recapOpen, setRecapOpen] = useState(false);
+  const [editingSeat, setEditingSeat] = useState(false);
 
+  // Name and role are chosen per room and kept for a refresh. The id is always
+  // the signed-in account: a seat stored by whoever used this tab before me is
+  // theirs, not mine.
   useEffect(() => {
-    if (!me || !connected) return;
+    const saved = readJson<Identity>("session", seatKey(roomId));
+    const mine = saved?.id === userId && !!saved.name && (saved.role === "player" || saved.role === "spectator");
+    setMe(mine ? { id: userId, name: saved.name, avatarSeed: saved.avatarSeed ?? "", role: saved.role } : null);
+    setReady(true);
+    rememberRoom(roomId);
+  }, [roomId, userId]);
+
+  // The deck a brand-new room opens with. An existing one keeps its own. Read
+  // through the router: window.location still shows the lobby while we arrive.
+  const query = useSearchParams();
+  const debug = query.has("debug");
+  const wantedDeck = query.get("deck");
+  const newRoomDeck = isDeckId(wantedDeck) ? wantedDeck : DEFAULT_DECK_ID;
+
+  const room = useRoom(roomId, me, brand.id, newRoomDeck);
+  const { players, revealed, loaded, link, canControl, myVote, deckId, recap } = room;
+  const deck = getDeck(deckId);
+  const roomName = roomLabel(roomId);
+
+  // The handler reads the current round through a ref, so it is registered once
+  // instead of on every change at the table.
+  const live = useRef({ room, me });
+  live.current = { room, me };
+  useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.ctrlKey || e.metaKey || e.altKey) return;
-      const el = e.target as HTMLElement | null;
-      const tag = el?.tagName;
-      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || el?.isContentEditable) return;
+      const { room, me } = live.current;
+      // Holding a key down is one press, not thirty rounds.
+      if (!me || !room.loaded || e.repeat || e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey) return;
+      const el = e.target instanceof Element ? e.target : null;
+      if (el?.closest("input, textarea, select, [contenteditable], dialog") || document.querySelector("dialog[open]")) return;
 
       if (e.key === "Enter" || e.key === " ") {
-        if (canControl) {
-          e.preventDefault();
-          if (revealed) reset();
-          else reveal();
-        }
-        return;
-      }
-      if (me.role === "spectator") return;
-      if (e.key === "Escape") {
-        if (myVote) vote(myVote);
-        return;
-      }
-      if (revealed) return;
-      const idx = deck.cards.findIndex((_, i) => cardHotkey(i) === e.key);
-      if (idx >= 0) {
+        // On a focused button or link these belong to that button.
+        if (!room.canControl || el?.closest("button, a")) return;
         e.preventDefault();
-        vote(deck.cards[idx]);
+        if (room.revealed) room.reset();
+        else room.reveal();
+        return;
+      }
+      if (me.role === "spectator" || room.revealed) return;
+      if (e.key === "Escape") {
+        if (room.myVote) room.vote(room.myVote);
+        return;
+      }
+      const card = getDeck(room.deckId).cards.find((_, i) => cardHotkey(i) === e.key);
+      if (card) {
+        e.preventDefault();
+        room.vote(card);
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [me, connected, canControl, revealed, myVote, deck, vote, reveal, reset]);
+  }, []);
 
-  // Joining ties the seat to the account (id = user id). If the name or avatar
-  // changed, remember it on the profile so it's the default next time too.
-  const join = (data: { name: string; role: PlayerRole; avatarSeed: string }) => {
-    const identity: Identity = { ...data, id: session.user.id, joinedAt: Date.now() };
-    sessionStorage.setItem(`pp:${roomId}`, JSON.stringify(identity));
-    setMe(identity);
+  // If the name or avatar changed, remember it on the profile so it's the
+  // default next time too.
+  const join = (data: SeatChoice) => {
+    const seat: Identity = { ...data, id: userId };
+    writeJson("session", seatKey(roomId), seat);
+    setMe(seat);
+    setEditingSeat(false);
     if (data.name !== profile.display_name || data.avatarSeed !== profile.avatar_seed) {
-      void updateProfile({ display_name: data.name, avatar_seed: data.avatarSeed });
+      updateProfile({ display_name: data.name, avatar_seed: data.avatarSeed });
     }
   };
 
-  const room: RoomState = useMemo(
-    () => ({ id: roomId, name: displayName, deckId, story, revealed, players }),
-    [roomId, displayName, deckId, story, revealed, players]
-  );
-
-  if (wrongBrand) return null; // redirecting to the lobby
+  const showRecap = useCallback(() => setRecapOpen(true), []);
+  const editSeat = useCallback(() => setEditingSeat(true), []);
 
   return (
-    <main className="flex h-[100dvh] flex-col">
+    <main className="flex h-[100dvh] flex-col overflow-hidden">
       <TopBar
         brand={brand}
-        roomName={room.name}
+        roomId={roomId}
+        roomName={roomName}
         deckName={deck.name}
         playerCount={players.length}
-        connected={connected}
+        link={me ? link : "connecting"}
         recapCount={recap.length}
-        onShowRecap={() => setRecapOpen(true)}
+        onShowRecap={showRecap}
+        onEditSeat={me ? editSeat : undefined}
       />
 
-      <div className="flex min-h-0 flex-1 items-center justify-center px-2 pb-4 pt-6 sm:px-16 sm:pb-10 sm:pt-12">
+      <div className="table-area min-h-0 flex-1 p-1.5 sm:px-6 sm:py-3">
         <PokerTable
-          room={room}
           brand={brand}
+          players={players}
+          story={room.story}
+          deckId={deckId}
+          revealed={revealed}
+          results={room.results}
           meId={me?.id ?? ""}
           canControl={canControl}
-          showResults={showResults}
-          animateReveal={animateReveal}
-          facilitatorId={facilitatorId}
-          winnerIds={winnerIds}
-          onReveal={reveal}
-          onReset={reset}
-          onStory={setStory}
-          onDeck={setDeck}
-          deadline={deadline}
-          onStartTimer={startTimer}
-          onCancelTimer={cancelTimer}
+          animateReveal={room.animateReveal}
+          facilitatorId={room.facilitatorId}
+          winnerIds={room.winnerIds}
+          deadline={room.deadline}
+          onReveal={room.reveal}
+          onReset={room.reset}
+          onStory={room.setStory}
+          onDeck={room.setDeck}
+          onStartTimer={room.startTimer}
+          onCancelTimer={room.stopTimer}
         />
       </div>
 
       <HandDeck
         deck={deck}
         myVote={myVote}
-        disabled={revealed || !connected}
+        disabled={revealed || !loaded}
         spectator={me?.role === "spectator"}
-        onPick={vote}
+        onPick={room.vote}
       />
 
-      {debug && (
-        <DebugPanel
-          meId={me?.id ?? ""}
-          connected={connected}
-          revealed={revealed}
-          showResults={showResults}
-          myVote={myVote}
-          canControl={canControl}
-          facilitatorId={facilitatorId}
-          players={players}
-          dbError={dbError}
-        />
-      )}
+      <ConnectionNotice link={me ? link : "connecting"} votePending={room.votePending} />
+      {debug && <DebugPanel meId={me?.id ?? ""} view={room} />}
 
-      {ready && !me && (
+      {ready && (!me || editingSeat) && (
         <JoinModal
-          roomName={displayName}
-          initialName={profile.display_name ?? ""}
-          initialAvatarSeed={profile.avatar_seed ?? ""}
+          roomName={roomName}
+          seated={!!me}
+          initial={me ?? { name: profile.display_name ?? "", avatarSeed: profile.avatar_seed ?? "", role: "player" }}
           onJoin={join}
+          onCancel={() => (me ? setEditingSeat(false) : router.push("/"))}
         />
       )}
 
       {recapOpen && (
-        <RecapModal
-          roomName={displayName}
-          entries={recap}
-          onClose={() => setRecapOpen(false)}
-          onClear={clearRecap}
-        />
+        <RecapModal roomName={roomName} entries={recap} onClose={() => setRecapOpen(false)} onClear={room.clearRecap} />
       )}
     </main>
   );

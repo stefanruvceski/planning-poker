@@ -36,20 +36,85 @@ a,
   touch-action: manipulation;
 }
 
+/* Everything below sits in the components layer, so a Tailwind utility on an
+   element wins over it. Unlayered, these rules beat every utility: the gold ring
+   on the chosen card and the tight chip stacks silently never applied. */
+@layer components {
 /* The hand sits above the phone's bottom browser bar / home indicator, so its
    cards stay tappable even when the address bar is docked at the bottom. Pairs
    with the app shell using 100dvh so the whole column stays within view. */
 .hand-pad {
   padding-bottom: calc(0.75rem + env(safe-area-inset-bottom));
 }
+.hand {
+  display: grid;
+  grid-template-columns: repeat(var(--half), minmax(0, 1fr));
+  gap: 6px;
+  padding-inline: 12px;
+  padding-top: 8px;
+}
+.hand-card {
+  height: 46px;
+  font-size: 14px;
+  transition: transform 0.18s cubic-bezier(0.34, 1.56, 0.64, 1), box-shadow 0.15s, opacity 0.2s;
+}
+.hand-card:disabled {
+  opacity: 0.4;
+}
+.hand-hotkey {
+  display: none;
+}
+.hand-card.hand-card-selected {
+  transform: translateY(-5px);
+  box-shadow: 0 0 0 3px var(--color-gold), 0 6px 16px rgba(0, 0, 0, 0.55);
+}
+.hand-card-selected:disabled {
+  opacity: 0.75;
+}
 @media (min-width: 640px) {
+  .hand {
+    display: flex;
+    justify-content: center;
+    gap: 8px;
+    padding-top: 18px;
+  }
+  .hand-card {
+    height: 74px;
+    width: 52px;
+    font-size: 16px;
+  }
+  .hand-hotkey {
+    display: block;
+  }
+  .hand-card-selected {
+    transform: translateY(-14px);
+  }
+}
+@media (hover: hover) {
+  .hand-card:hover:not(:disabled, .hand-card-selected) {
+    transform: translateY(-8px);
+  }
+}
+/* A phone on its side: every pixel of height goes to the table. */
+@media (max-height: 480px) {
   .hand-pad {
-    padding-bottom: 1.25rem;
+    padding-bottom: calc(6px + env(safe-area-inset-bottom));
+  }
+  .hand {
+    padding-top: 6px;
+  }
+  .hand-card {
+    height: 40px;
+    font-size: 14px;
+  }
+  .hand-card-selected {
+    transform: translateY(-4px);
   }
 }
 
 /* ---- Table ---- */
 .felt {
+  border-radius: inherit;
   /* Felt weave over the green, so it reads as cloth instead of a gradient. */
   background-image: repeating-linear-gradient(0deg, rgba(0, 0, 0, 0.05) 0 1px, transparent 1px 3px),
     repeating-linear-gradient(90deg, rgba(255, 255, 255, 0.022) 0 1px, transparent 1px 3px),
@@ -62,7 +127,7 @@ a,
   content: "";
   position: absolute;
   inset: 7px;
-  border-radius: 9999px;
+  border-radius: inherit;
   border: 1.5px dashed rgba(255, 219, 150, 0.16);
   pointer-events: none;
 }
@@ -70,7 +135,6 @@ a,
 .rail {
   background: linear-gradient(180deg, #5c483a 0%, #3a2e26 35%, #241f1c 62%, #120f0e 100%);
   box-shadow: 0 26px 70px rgba(0, 0, 0, 0.72), inset 0 0 0 1px rgba(196, 150, 74, 0.32);
-  border-radius: 9999px;
 }
 
 /* Specular sweep along the top of the rail - the thing that makes the wood
@@ -79,7 +143,7 @@ a,
   content: "";
   position: absolute;
   inset: 0;
-  border-radius: 9999px;
+  border-radius: inherit;
   background: linear-gradient(
     180deg,
     rgba(255, 236, 200, 0.34) 0%,
@@ -129,7 +193,117 @@ a,
   transform: translateY(2px);
 }
 
+/* Seats and cards are placed by lib/tableLayout.ts, which assumes these sizes
+   (see SIZES there). Moving is a transform, so it never triggers layout. */
+.table-spot {
+  position: absolute;
+  left: 0;
+  top: 0;
+  transition: transform 0.45s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.3s;
+}
+.table-card {
+  width: 50px;
+  height: 68px;
+  font-size: 16px;
+}
+.table-centre {
+  gap: 7px;
+}
+.seat {
+  display: flex;
+  width: 112px;
+  flex-direction: column;
+  align-items: center;
+  transition: opacity 0.3s, filter 0.3s;
+}
+.seat-avatar {
+  width: 58px;
+  height: 58px;
+  transition: box-shadow 0.25s;
+}
+.seat-name {
+  margin-top: 5px;
+  font-size: 12px;
+  line-height: 19px;
+}
+.seat-info {
+  margin-top: 2px;
+  display: flex;
+  height: 20px;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+/* Lost connection: still their seat, visibly on hold. */
+.seat-away .seat-avatar {
+  filter: grayscale(1);
+  opacity: 0.45;
+}
+.seat-away .seat-name {
+  opacity: 0.7;
+}
+
+.table-snug .table-card {
+  width: 36px;
+  height: 50px;
+  font-size: 13px;
+}
+.table-snug .seat {
+  width: 66px;
+}
+.table-snug .seat-avatar {
+  width: 42px;
+  height: 42px;
+}
+.table-snug .seat-name {
+  font-size: 11px;
+  line-height: 17px;
+}
+/* No room for the word on a phone; the ring around the avatar says it. */
+.table-snug .seat-info {
+  gap: 3px;
+}
+.table-snug .seat:not(.seat-away) .seat-status {
+  display: none;
+}
+
+.table-tight .table-card {
+  width: 28px;
+  height: 38px;
+  font-size: 11px;
+}
+.table-tight .table-centre {
+  gap: 3px;
+}
+.table-tight .seat {
+  width: 72px;
+}
+.table-tight .seat-avatar {
+  width: 34px;
+  height: 34px;
+}
+.table-tight .seat-name {
+  margin-top: 3px;
+  font-size: 10px;
+  line-height: 15px;
+}
+.table-tight .seat-info {
+  display: none;
+}
+
 /* ---- Cards ---- */
+.card-flip {
+  position: relative;
+  height: 100%;
+  width: 100%;
+  transform-style: preserve-3d;
+  transition: transform 0.5s ease-in-out;
+}
+.card-flip-open {
+  transform: rotateY(180deg);
+}
+
 .card-back {
   background-image: repeating-linear-gradient(45deg, rgba(255, 255, 255, 0.17) 0 2px, transparent 2px 7px),
     repeating-linear-gradient(-45deg, rgba(255, 255, 255, 0.17) 0 2px, transparent 2px 7px),
@@ -191,6 +365,23 @@ a,
   border-radius: 9999px;
   background: var(--chip-body);
   box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.4), inset 0 -2px 3px rgba(0, 0, 0, 0.25);
+}
+
+/* Three chips that slide from the card to the pot and on to the winner. */
+.chip-stack {
+  position: absolute;
+  left: -10px;
+  top: -15px;
+  width: 20px;
+  height: 30px;
+  pointer-events: none;
+  transition: transform 0.6s cubic-bezier(0.3, 1.25, 0.5, 1), opacity 0.45s ease-in;
+  animation: chips-in 0.25s ease-out;
+}
+@keyframes chips-in {
+  from {
+    opacity: 0;
+  }
 }
 
 /* Tiny chip that sits beside the running total on a name plate. */
@@ -263,40 +454,86 @@ a,
   color: #12151c;
 }
 
-.btn-felt {
-  --btn-top: #3aa15c;
-  --btn-bottom: #1f7038;
-  --btn-edge: #124a24;
-  color: #f2fff6;
-}
-
 /* ---- Type ---- */
 .table-label {
   text-shadow: 0 2px 3px rgba(0, 0, 0, 0.75);
 }
 
-/* Reveal button nudge: once everyone has voted, a gold ring breathes outward.
-   Uses outline (not box-shadow) so it never fights the button's raised look. */
+/* The 3-2-1. */
+@keyframes count-number {
+  0% {
+    transform: scale(1.7);
+    opacity: 0;
+  }
+  35% {
+    transform: scale(0.94);
+    opacity: 1;
+  }
+  55%,
+  85% {
+    transform: scale(1);
+    opacity: 1;
+  }
+  100% {
+    transform: scale(0.6);
+    opacity: 0;
+  }
+}
+@keyframes count-ring {
+  from {
+    transform: scale(0.5);
+    opacity: 0.5;
+  }
+  to {
+    transform: scale(1.9);
+    opacity: 0;
+  }
+}
+.count-number {
+  animation: count-number 0.8s ease-out both;
+}
+.count-ring {
+  animation: count-ring 0.7s ease-out both;
+}
+
+/* Reveal button nudge: once everyone has voted, a gold ring breathes outward. A
+   layer of its own that only fades and scales, so it costs no repainting. */
 @keyframes reveal-ready {
   0%,
   100% {
-    outline-color: rgba(240, 180, 41, 0);
-    outline-offset: 2px;
+    opacity: 0;
+    transform: scale(0.98);
   }
   50% {
-    outline-color: rgba(240, 180, 41, 0.9);
-    outline-offset: 5px;
+    opacity: 0.9;
+    transform: scale(1.03);
   }
 }
-
 .reveal-ready {
-  outline: 3px solid rgba(240, 180, 41, 0);
+  position: relative;
+}
+.reveal-ready::after {
+  content: "";
+  position: absolute;
+  inset: -6px;
+  border-radius: 9999px;
+  border: 3px solid var(--color-gold);
+  pointer-events: none;
+  will-change: transform, opacity;
   animation: reveal-ready 1.15s ease-in-out infinite;
+}
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .reveal-ready {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+  .reveal-ready::after {
     animation: none;
-    outline-color: rgba(240, 180, 41, 0.9);
+    opacity: 0.9;
   }
 }
