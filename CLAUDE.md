@@ -76,6 +76,8 @@ A room is `/room/<brand>__<slug>`; anything else that is typed redirects there.
 
 **An idle table is silent.** `seat_beats` must stay out of the realtime publication: when heartbeats were rows of `participants`, ten idle players streamed 500 messages a minute. Unchanged players keep their object identity, so a sync that brings nothing new renders nothing.
 
+**Never remove a DOM node React rendered.** Swapping the favicon used to take Next's `<link>` out of the head; React then failed on the next navigation, and the address changed while the old page stayed on screen. Edit attributes instead.
+
 **Custom CSS classes stay in `@layer components`.** Outside a layer they beat every Tailwind utility, which is how the ring around the chosen card went missing.
 
 ## The chip game

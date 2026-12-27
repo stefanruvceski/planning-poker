@@ -223,34 +223,34 @@ export function TenantProvider({ children }: { children: React.ReactNode }) {
   }, [brandName, router]);
 
   // Reflect the tenant in the browser tab: the brand's logo as the favicon and
-  // its name in the title. A brand with no logo keeps the default app icon
-  // (app/icon.svg). Cleaned up on sign-out / brand change so the default returns.
+  // its name in the title. A brand with no logo keeps the default app icon.
+  //
+  // The tags in <head> belong to React, so they are only ever edited, never
+  // removed or added: taking one out makes React fail on the next navigation, and
+  // the address changes while the old page stays on screen. Each page brings its
+  // own tags, hence the observer.
   useEffect(() => {
     if (!brandName) return;
+    const title = `${brandName} · Planning Poker`;
     const prevTitle = document.title;
-    document.title = `${brandName} · Planning Poker`;
-
-    let restore: (() => void) | undefined;
-    if (logo) {
-      // Swap the favicon by REMOVING the icon links Next rendered and adding a
-      // fresh one - just appending another link doesn't reliably override the
-      // existing icon, and removing + re-adding forces the browser to refetch.
-      const prevIcons = Array.from(document.querySelectorAll<HTMLLinkElement>('link[rel~="icon"]'));
-      prevIcons.forEach((el) => el.remove());
-      const link = document.createElement("link");
-      link.rel = "icon";
-      link.type = logo.startsWith("data:image/svg") ? "image/svg+xml" : "image/png";
-      link.href = logo;
-      document.head.appendChild(link);
-      restore = () => {
-        link.remove();
-        prevIcons.forEach((el) => document.head.appendChild(el));
-      };
-    }
-
+    const icons = new Map<HTMLLinkElement, { href: string; type: string }>();
+    const apply = () => {
+      if (document.title !== title) document.title = title;
+      if (!logo) return;
+      document.querySelectorAll<HTMLLinkElement>('link[rel~="icon"]').forEach((el) => {
+        if (icons.has(el)) return;
+        icons.set(el, { href: el.href, type: el.type });
+        el.type = logo.startsWith("data:image/svg") ? "image/svg+xml" : "image/png";
+        el.href = logo;
+      });
+    };
+    apply();
+    const watch = new MutationObserver(apply);
+    watch.observe(document.head, { childList: true });
     return () => {
+      watch.disconnect();
       document.title = prevTitle;
-      restore?.();
+      icons.forEach((was, el) => Object.assign(el, was));
     };
   }, [brandName, logo]);
 

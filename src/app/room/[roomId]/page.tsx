@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useParams, useRouter } from "next/navigation";
+import { useParams, useRouter, useSearchParams } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
 import ConnectionNotice from "@/components/ConnectionNotice";
 import DebugPanel from "@/components/DebugPanel";
@@ -57,7 +57,6 @@ function Table({ roomId }: { roomId: string }) {
 
   const [me, setMe] = useState<Identity | null>(null);
   const [ready, setReady] = useState(false); // storage read, avoids a modal flash
-  const [debug, setDebug] = useState(false);
   const [recapOpen, setRecapOpen] = useState(false);
   const [editingSeat, setEditingSeat] = useState(false);
 
@@ -65,7 +64,6 @@ function Table({ roomId }: { roomId: string }) {
   // the signed-in account: a seat stored by whoever used this tab before me is
   // theirs, not mine.
   useEffect(() => {
-    setDebug(new URLSearchParams(window.location.search).has("debug"));
     const saved = readJson<Identity>("session", seatKey(roomId));
     const mine = saved?.id === userId && !!saved.name && (saved.role === "player" || saved.role === "spectator");
     setMe(mine ? { id: userId, name: saved.name, avatarSeed: saved.avatarSeed ?? "", role: saved.role } : null);
@@ -73,11 +71,12 @@ function Table({ roomId }: { roomId: string }) {
     rememberRoom(roomId);
   }, [roomId, userId]);
 
-  // The deck a brand-new room opens with. An existing one keeps its own.
-  const [newRoomDeck] = useState(() => {
-    const wanted = typeof window === "undefined" ? null : new URLSearchParams(window.location.search).get("deck");
-    return isDeckId(wanted) ? wanted : DEFAULT_DECK_ID;
-  });
+  // The deck a brand-new room opens with. An existing one keeps its own. Read
+  // through the router: window.location still shows the lobby while we arrive.
+  const query = useSearchParams();
+  const debug = query.has("debug");
+  const wantedDeck = query.get("deck");
+  const newRoomDeck = isDeckId(wantedDeck) ? wantedDeck : DEFAULT_DECK_ID;
 
   const room = useRoom(roomId, me, brand.id, newRoomDeck);
   const { players, revealed, loaded, link, canControl, myVote, deckId, recap } = room;
