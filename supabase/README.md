@@ -9,6 +9,10 @@ repairs whatever the stream missed.
 Run each file in `migrations/` **once, in order**: Supabase Dashboard → SQL
 Editor → paste the whole file → Run (or `supabase db push`).
 
+Check that the last line made it into the editor before running: pasted scripts
+have been cut off at 20,000 characters. A longer file can be run in pieces, split
+between statements, each wrapped in its own `begin;` … `commit;`.
+
 | File | What it does |
 |------|--------------|
 | `0001` | rooms, participants, votes |

@@ -4,6 +4,9 @@
 -- running the previous version of the app keep working against it, so the order
 -- is: run this first, then deploy the new app.
 --
+-- (Functions assign with := on purpose: the dashboard's SQL editor takes a
+-- "select into" inside a function for a new table and edits the script.)
+--
 -- What it fixes (each was reproduced before it was changed):
 --   * A player whose tab slept for 40s was deleted from the table and nothing
 --     ever seated them again. Seats now go "away" first, are kept for five
@@ -50,10 +53,6 @@ create table if not exists public.seat_beats (
   leaving_at timestamptz,
   primary key (room_id, player_id)
 ) with (fillfactor = 70);
-
-insert into public.seat_beats (room_id, player_id, last_seen)
-  select room_id, player_id, last_seen from public.participants
-  on conflict do nothing;
 
 -- What a seat was worth when it was vacated, so coming back restores it.
 create table if not exists public.seat_memory (
@@ -147,11 +146,11 @@ begin
       -- is either already visible here or will be refused. Only people seated
       -- right now count (away ones included), so the numbers always match the
       -- cards on the table - and don't shift if somebody leaves afterwards.
-      select coalesce(jsonb_object_agg(v.player_id, v.value), '{}'::jsonb)
-        into new.results
-        from public.votes v
-        join public.participants p using (room_id, player_id)
-       where v.room_id = new.id and v.round_rev = new.rev and p.role = 'player';
+      new.results := (
+        select coalesce(jsonb_object_agg(v.player_id, v.value), '{}'::jsonb)
+          from public.votes v
+          join public.participants p using (room_id, player_id)
+         where v.room_id = new.id and v.round_rev = new.rev and p.role = 'player');
       new.deadline := null;
     end if;
     new.updated_at := now();
@@ -174,10 +173,10 @@ begin
   if tg_op = 'INSERT' then
     -- Coming back the same day restores the tally; within ten minutes also the
     -- place in the seating order (the star, and with it the controls).
-    select * into m from public.seat_memory
-     where room_id = new.room_id and player_id = new.player_id
-       and brand_id = new.brand_id and left_at > now() - interval '12 hours';
-    if found then
+    m := (select s from public.seat_memory s
+           where s.room_id = new.room_id and s.player_id = new.player_id
+             and s.brand_id = new.brand_id and s.left_at > now() - interval '12 hours');
+    if m.room_id is not null then
       new.chips := m.chips;
       new.paid_rev := m.paid_rev;
       if m.left_at > now() - interval '10 minutes' then
@@ -185,17 +184,13 @@ begin
       end if;
     end if;
     -- A vote already in for the current round still counts, so say so.
-    new.has_voted := false;
-    new.voted_rev := -1;
-    if new.role = 'player' then
-      select true, v.round_rev into new.has_voted, new.voted_rev
+    new.voted_rev := coalesce((
+      select v.round_rev
         from public.votes v
         join public.rooms r on r.id = v.room_id and r.rev = v.round_rev
-       where v.room_id = new.room_id and v.player_id = new.player_id
-         and (not r.revealed or r.results ? new.player_id);
-      new.has_voted := coalesce(new.has_voted, false);
-      new.voted_rev := coalesce(new.voted_rev, -1);
-    end if;
+       where v.room_id = new.room_id and v.player_id = new.player_id and new.role = 'player'
+         and (not r.revealed or r.results ? new.player_id)), -1);
+    new.has_voted := new.voted_rev >= 0;
     insert into public.seat_beats (room_id, player_id) values (new.room_id, new.player_id)
       on conflict (room_id, player_id) do update set last_seen = now(), leaving_at = null;
   elsif new.role = 'spectator' and old.role <> 'spectator' then
@@ -304,8 +299,7 @@ begin
     raise exception 'This table belongs to another team' using errcode = '42501';
   end if;
 
-  select * into v_room from public.rooms where id = p_room_id and brand_id = v_brand;
-  if not found then
+  if not exists (select 1 from public.rooms where id = p_room_id and brand_id = v_brand) then
     insert into public.rooms (id, deck_id, brand_id) values (p_room_id, p_deck_id, v_brand)
       on conflict (id) do nothing;
   end if;
@@ -332,16 +326,16 @@ begin
 
   perform public.sweep_room(p_room_id);
 
-  select * into v_room from public.rooms where id = p_room_id and brand_id = v_brand;
-  if not found then
+  v_room := (select r from public.rooms r where r.id = p_room_id and r.brand_id = v_brand);
+  if v_room.id is null then
     raise exception 'This table belongs to another team' using errcode = '42501';
   end if;
-  select coalesce(jsonb_agg(jsonb_build_object(
-           'room_id', room_id, 'player_id', player_id, 'name', name, 'avatar_seed', avatar_seed,
-           'role', role, 'has_voted', has_voted, 'voted_rev', voted_rev, 'chips', chips,
-           'joined_at', joined_at, 'away', away, 'seq', seq)), '[]'::jsonb)
-    into v_seats
-    from public.participants where room_id = p_room_id and brand_id = v_brand;
+  v_seats := (
+    select coalesce(jsonb_agg(jsonb_build_object(
+             'room_id', room_id, 'player_id', player_id, 'name', name, 'avatar_seed', avatar_seed,
+             'role', role, 'has_voted', has_voted, 'voted_rev', voted_rev, 'chips', chips,
+             'joined_at', joined_at, 'away', away, 'seq', seq)), '[]'::jsonb)
+      from public.participants where room_id = p_room_id and brand_id = v_brand);
 
   return jsonb_build_object(
     'now', floor(extract(epoch from clock_timestamp()) * 1000)::bigint,
@@ -405,11 +399,11 @@ language plpgsql security definer set search_path = public, pg_temp as $$
 declare
   v_rev integer;
 begin
-  select rev into v_rev from public.rooms
-   where id = p_room_id and brand_id = public.current_brand() and not revealed
-     and (p_round_rev is null or rev = p_round_rev)
-     for share;
-  if not found then return false; end if;
+  v_rev := (select r.rev from public.rooms r
+             where r.id = p_room_id and r.brand_id = public.current_brand() and not r.revealed
+               and (p_round_rev is null or r.rev = p_round_rev)
+               for share);
+  if v_rev is null then return false; end if;
   delete from public.votes where room_id = p_room_id and player_id = auth.uid()::text;
   update public.participants set has_voted = false, voted_rev = v_rev
    where room_id = p_room_id and player_id = auth.uid()::text and has_voted;
@@ -428,7 +422,7 @@ begin
    where id = p_room_id and brand_id = public.current_brand() and rev = p_rev and not revealed
   returning * into v_room;
   if not found then
-    select * into v_room from public.rooms where id = p_room_id and brand_id = public.current_brand();
+    v_room := (select r from public.rooms r where r.id = p_room_id and r.brand_id = public.current_brand());
   end if;
   return public.room_json(v_room);
 end $$;
@@ -442,7 +436,7 @@ begin
    where id = p_room_id and brand_id = public.current_brand() and rev = p_rev
   returning * into v_room;
   if not found then
-    select * into v_room from public.rooms where id = p_room_id and brand_id = public.current_brand();
+    v_room := (select r from public.rooms r where r.id = p_room_id and r.brand_id = public.current_brand());
   end if;
   return public.room_json(v_room);
 end $$;
@@ -460,7 +454,7 @@ begin
    where id = p_room_id and brand_id = public.current_brand() and rev = p_rev and not revealed
   returning * into v_room;
   if not found then
-    select * into v_room from public.rooms where id = p_room_id and brand_id = public.current_brand();
+    v_room := (select r from public.rooms r where r.id = p_room_id and r.brand_id = public.current_brand());
   end if;
   return public.room_json(v_room);
 end $$;
@@ -481,7 +475,7 @@ begin
      and r.rev = p_rev and not r.revealed and r.deadline <= now()
   returning * into v_room;
   if not found then
-    select * into v_room from public.rooms where id = p_room_id and brand_id = public.current_brand();
+    v_room := (select r from public.rooms r where r.id = p_room_id and r.brand_id = public.current_brand());
   end if;
   return public.room_json(v_room);
 end $$;
@@ -509,6 +503,11 @@ language sql stable security definer set search_path = public, pg_temp as $$
     join public.votes v on v.room_id = r.id and v.round_rev = r.rev
    where r.id = p_room_id and r.revealed and r.brand_id = public.current_brand()
 $$;
+
+-- From here on seats are swept by their beats, so everybody seated gets a fresh one.
+insert into public.seat_beats (room_id, player_id)
+  select room_id, player_id from public.participants
+  on conflict (room_id, player_id) do update set last_seen = now();
 
 -- Kept for tabs still on the previous version: a seat they lost comes back with
 -- their next beat. The 5s stops a beat already in flight when the tab closed.
@@ -591,9 +590,9 @@ begin
     raise exception 'Too many attempts. Please try again in an hour.';
   end if;
 
-  select id into v_match from public.brands
-   where id = v_brand and join_code_hash is not null
-     and join_code_hash = extensions.crypt(trim(p_code), join_code_hash);
+  v_match := (select b.id from public.brands b
+               where b.id = v_brand and b.join_code_hash is not null
+                 and b.join_code_hash = extensions.crypt(trim(p_code), b.join_code_hash));
   if v_match is null then
     insert into public.join_attempts (user_id, brand_id) values (v_me, v_brand);
     return null;
