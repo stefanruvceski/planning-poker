@@ -109,6 +109,21 @@ test("a vote made offline arrives once the connection is back", async (t) => {
   assert.equal(view().votePending, false);
 });
 
+test("a snapshot read just before my vote cannot take it back", async (t) => {
+  const { db, session, view, api } = table(t);
+  await settle();
+  const before = { now: null, room: { ...db.room }, seats: db.seats.map((s) => ({ ...s })), reseated: false };
+  let answer!: () => void;
+  api.sync = () => new Promise((resolve) => (answer = () => resolve(before)));
+  session.vote("3d"); // the click...
+  page.dispatchEvent(new Event("visibilitychange")); // ...then a sync that reads too early
+  await settle(5);
+  answer();
+  await settle(5);
+  assert.equal(view().myVote, "3d");
+  assert.equal(view().players.find((p) => p.id === "a")!.hasVoted, true);
+});
+
 test("the reveal and its values arrive as one, and the pot is claimed once", async (t) => {
   const { db, session, view, feed, touch } = table(t);
   await settle();

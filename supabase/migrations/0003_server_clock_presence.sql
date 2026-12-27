@@ -12,6 +12,13 @@
 -- Fix: last_seen and the freshness window are both evaluated in the database
 -- (now()), so no client clock is ever compared to another's. Run after 0002.
 
+-- Guard: running this again later would undo what newer migrations changed.
+do $$ begin
+  if to_regclass('public.seat_beats') is not null then
+    raise exception '0003 has already been superseded by 0005. Nothing was changed.';
+  end if;
+end $$;
+
 -- How long a seat may go without a heartbeat before it's swept, in server time.
 -- Keep in sync with the client's heartbeat interval (must be several beats).
 create or replace function public.heartbeat(p_room_id text)

@@ -8,7 +8,9 @@ UI language is English (the team spans several countries). Code comments in Engl
 
 ```bash
 npm install
-npm run dev        # http://localhost:3210 -> redirects to /room/default
+npm run dev        # http://localhost:3210
+npm test           # rules, geometry and the room session, no browser needed
+npm run typecheck
 ```
 
 `.env.local` holds `NEXT_PUBLIC_SUPABASE_URL` and `NEXT_PUBLIC_SUPABASE_ANON_KEY`. The key is a publishable one, meant to sit in the browser. If the file is missing the app throws on boot with a clear message from `src/lib/supabase.ts`.
@@ -16,47 +18,65 @@ npm run dev        # http://localhost:3210 -> redirects to /room/default
 ## Stack and why
 
 - **Next.js 15 (App Router) + TypeScript + Tailwind v4** — deploys free on Vercel.
-- **Supabase Postgres + Realtime** — Vercel is serverless and cannot hold a WebSocket, so the server side is the database. Room state lives in Postgres (`rooms` / `participants` / `votes`, see `supabase/migrations`), the single source of truth every client reconciles against; Realtime just streams row changes so the table stays live. A dropped client re-reads the truth on reconnect instead of drifting. This replaced an earlier presence-only design where each client held its own copy and gossiped it — which desynced the moment a socket dropped. No auth yet: the anon (publishable) key does everything, and **RLS keeps a vote value unreadable until the reveal** (see `revealed_votes()`).
-- **DiceBear (bottts)** — avatars generated locally as SVG, no API calls. Style is one constant in `src/config/avatars.ts`. The `funEmoji` style was rejected: it draws sick faces and surgical masks.
-- **Framer Motion** — card flip on reveal.
+- **Supabase Postgres + Realtime + Auth** — Vercel is serverless and cannot hold a WebSocket, so the server side is the database. Room state lives in Postgres (see `supabase/migrations`), the single source of truth every client reconciles against; Realtime just streams row changes so the table stays live. Login is required (magic link, 6-digit code, or a guest with a team code), and RLS keeps every brand to itself.
+- **DiceBear (bottts)** — avatars generated locally as SVG, no API calls. Imported from `@dicebear/bottts`, never from `@dicebear/collection`, which adds 60–90 kB for thirty unused styles. The `funEmoji` style was rejected: it draws sick faces and surgical masks.
+- **No animation library.** Card flip, chips and the 3-2-1 are CSS transforms in `globals.css`; framer-motion was removed for its weight.
 
 ## Architecture
 
 ```
-src/config/decks.ts      card decks — edit values here, no UI needed. Default is
-                         "days" (<1d, 2d…10d). A label like "3d" is not a number,
-                         so `values` says what each card is worth in the average
-                         and `suffix` puts the unit back on it.
-src/config/avatars.ts    avatar style + seed helpers
-src/config/room.ts       room name + deck id
-src/lib/useRoom.ts       ALL room logic — reads/writes the Postgres tables and
-                         subscribes to their changes; recovers on a dropped socket
-src/lib/stats.ts         average / consensus, spectators excluded
-src/components/          PokerTable, Seat, PlayingCard, ChipStack, FeltEmblem, HandDeck, StoryBar, TopBar, JoinModal
-src/app/room/[roomId]/   the table
-supabase/migrations/     the schema (tables, RLS, revealed_votes RPC). Run it once
-                         against the project — see supabase/README.md
+src/config/decks.ts        card decks — edit values here, no UI needed. Default is
+                           "days" (<1d, 2d…10d). A label like "3d" is not a number,
+                           so `values` says what each card is worth in the average
+                           and `suffix` puts the unit back on it.
+src/config/avatars.ts      avatar style (seed.ts: the seed, kept apart so login
+                           doesn't load the generator)
+src/config/room.ts         room ids: slugs, the one canonical address of a table
+src/lib/tenant.tsx         login gate and brand; components/LoginScreens.tsx
+src/lib/roomSession.ts     ALL room behaviour, no React: seat, sync, votes, pot, recap
+src/lib/useRoom.ts         React's window onto a session
+src/lib/roomState.ts       pure merging of snapshots and streamed changes
+src/lib/roomApi.ts         every database call, and the realtime channel
+src/lib/legacyRoomApi.ts   the same for a database without migration 0005 —
+                           delete once every environment has it
+src/lib/latest.ts          delivers the newest value, in order, until it lands
+src/lib/ticker.ts          timers that background tabs don't slow down
+src/lib/tableLayout.ts     where seats and cards go (sizes pair with globals.css)
+src/lib/stats.ts           average / consensus / counter; scoring.ts: the pot
+src/components/            PokerTable, Seat, PlayingCard, ChipStack, HandDeck, …
+src/app/room/[roomId]/     the table
+supabase/                  migrations, seeds, SQL checks — see supabase/README.md
 ```
 
-Route is already parameterised: `/room/anything` is its own independent room row, so several teams can play in parallel today. There is just no lobby UI yet.
+A room is `/room/<brand>__<slug>`; anything else that is typed redirects there.
 
 ## Rules that must not regress
 
-**A vote value is never readable before the reveal.** It is written straight to the `votes` table, but that table has no select grant and no select policy — the only way to read a value is `revealed_votes()`, which returns it only once `rooms.revealed` is true (and only for the current `rev`). The `participants` row carries `has_voted` but never the value. Do not "simplify" by exposing votes over Realtime or reading the table directly — that defeats the hidden vote.
+**A player at the table stays at the table.** A quiet seat goes `away` first and is freed only after five minutes; every `sync_room` takes the seat back if it is gone, with its chips and vote. Nothing the network does may unmount the room: `tenant.tsx` retries failures and only an actual "no" from the database leads back to the login screen. auth-js hands out a new session object on every return to the tab, so never key an effect on `session` — key it on the user id.
 
-**Chip colour must not encode the vote before the reveal.** Every stack on the felt uses `chip-hidden` while the round is open; `chipTone()` only picks a denomination colour once `showResults` is true. Colouring by value earlier would let anyone read the estimates off the table and defeat the hidden vote above.
+**A vote value is never readable before the reveal.** It is written through `cast_vote()`; the `votes` table has no select grant and no select policy. The database copies the votes into `rooms.results` in the very statement that reveals the round, and wipes them when it closes. `participants` carries `has_voted` but never the value. Do not "simplify" by exposing votes over Realtime or reading the table directly — that defeats the hidden vote.
 
-**The pot is settled once, from the whole round.** `showResults` is only true when the round is revealed AND `revealed_votes()` has returned, so `settlePot` always runs over the full vote set — it never pays out mid-arrival. The award is guarded by `rev`, persisted to `sessionStorage`, because otherwise a refresh during a revealed round pays the same pot twice. That was a live bug, not a hypothetical.
+**Chip colour must not encode the vote before the reveal.** Every stack on the felt uses `chip-hidden` while the round is open; `chipTone()` only picks a denomination colour once the cards have turned.
+
+**The winner is not given away early.** The database pays the pot the instant the round is revealed, about four seconds before the chips are pushed across. `PokerTable` shows the old tally and crown until then.
+
+**The pot is settled once, from the whole round.** `settlePot` runs over `results`, the complete set of cards, never over the player list, which keeps moving. `award_chips` pays a seat once per round (`paid_rev`), however often it is asked.
 
 **Spectators never count.** Not in the average, not in the "x / y voted" counter. That is the whole point of the role (typically the PM).
 
-**The spectator is the facilitator.** Only they can edit the story, reveal, and start a new round; the people estimating only estimate. Fallback: if the room has no spectator at all, the longest-seated player (the one with the star) takes over the controls, otherwise the table would be stuck forever.
+**The spectator is the facilitator.** Only they can edit the story, reveal, and start a new round; the people estimating only estimate. Fallback: if no spectator is there (or the only one is away), the longest-seated player takes over the controls, otherwise the table would be stuck. This is a rule of the UI, not of the database: anyone in the brand could call `reveal_room`.
 
-**The reveal is atomic.** `useRoom` exposes two flags: `revealed` (round state — locks voting immediately) and `showResults` (revealed AND the values are in, i.e. `revealedRev === rev`). Cards and the average are driven by `showResults` only, so the whole table turns in one go rather than card by card. Because votes now arrive as a single RPC result, there is no per-vote trickle to wait out.
+**The reveal is atomic.** `revealed` locks voting; `results` carries every card at once. They arrive as one row change, and the table turns in one go. Who counts is decided by the database at that moment, so every screen shows the same average, and it doesn't shift when somebody leaves afterwards.
 
-**A new round is a `rev` bump.** `reset` / deck change set `revealed: false` and `rev: rev + 1`; a vote or `has_voted` flag from an older `rev` simply stops counting (both carry the `rev` they were cast at). So opening a round needs no cleanup writes. Editing the story or the timer must NOT bump `rev` — that would wrongly clear votes.
+**A round only moves forward.** A new round, another deck, or un-revealing bumps `rev` by one, in a trigger; a vote from another `rev` is refused. Every control names the round it was clicked in, so a double click or a stale tab does nothing. Editing the story or the timer must NOT bump `rev` — that would wrongly clear votes.
 
-**The database is the single source of truth.** Clients never negotiate state with each other; they write to Postgres and read it back through Realtime. On any (re)connect, `useRoom` re-reads `rooms` + `participants` (+ `revealed_votes` if revealed) so a client that dropped its socket reconciles to the truth instead of drifting. Do not reintroduce peer-to-peer round state (presence/broadcast gossip) — that is exactly the desync this replaced.
+**The database is the single source of truth.** Clients never negotiate state with each other. Rows carry a `seq`, and an older one never overwrites a newer one. Realtime reports itself subscribed a moment before changes really flow, so `live` waits for the `system` confirmation and then syncs. Do not reintroduce peer-to-peer round state (presence/broadcast gossip) — that is exactly the desync this replaced.
+
+**No browser clock is compared to another.** Presence and the timer run on the server's `now()`; clients only show the distance to it.
+
+**An idle table is silent.** `seat_beats` must stay out of the realtime publication: when heartbeats were rows of `participants`, ten idle players streamed 500 messages a minute. Unchanged players keep their object identity, so a sync that brings nothing new renders nothing.
+
+**Custom CSS classes stay in `@layer components`.** Outside a layer they beat every Tailwind utility, which is how the ring around the chosen card went missing.
 
 ## The chip game
 
@@ -65,34 +85,30 @@ closest to the average, split evenly on a tie. `?` and `☕` are not estimates, 
 they neither ante nor play. The running total sits on each name plate where the
 old table kept the chip count, and the leader wears a crown.
 
-Nobody arbitrates. Every client runs `settlePot` over the same votes at the same
-moment and reaches the same answer, then writes **only its own** `chips` back to
-its `participants` row. Realtime carries the new total to everyone, and a client
-that somehow disagreed could not corrupt anybody else's tally.
+Nobody arbitrates. Every client runs `settlePot` over the same cards and reaches
+the same answer, then claims **only its own** chips. Closeness is measured against
+the exact mean; only the displayed average is rounded.
 
 Note that with exactly two estimators every round is a tie, because the mean of
 two numbers is equidistant from both. The game only gets interesting from three
-people up.
+people up. T-shirt sizes have no mean, so that deck plays without a pot.
 
-Totals live in the `participants.chips` column, so they survive a refresh (and
-even a closed tab, until the seat is swept). There is no "end of planning" event;
-the tally simply stands.
+The tally belongs to the seat and is kept for 12 hours after leaving it, so it
+survives a refresh, a closed tab and lunch, and starts fresh the next day.
 
 ## State of play
 
-Done: single table, join modal (name + spectator toggle + random avatar), live presence, hidden voting, reveal with flip animation, average + distribution, consensus, new round, facilitator-only controls, live story field.
+Done: lobby with team tables and custom rooms, login and per-brand isolation, guests with a team code, deck selection, hidden voting, reveal with flip animation, average + distribution, timer, session recap, phone layout.
 
-Not done yet, in the order the owner wants them:
+Not done yet:
 
-1. Lobby / creating tables from the UI
-2. Login (Supabase Auth) and per-team tables
-3. Deck selection by whoever creates the table
-4. Mobile layout — the table is desktop-first and cramped on a phone
-5. Estimation history — impossible today, nothing is persisted
+1. Estimation history beyond the current tab — the recap lives in sessionStorage
+2. Facilitator rights enforced by the database
+3. An admin screen for brands, teams and invites (SQL only today)
 
 ## Deployment
 
-Vercel, framework auto-detected, no `vercel.json` needed. Nothing to configure on the Supabase side — the browser talks to Supabase directly, Vercel only serves static JS.
+Vercel, framework auto-detected, no `vercel.json` needed. On the Supabase side, run any new file in `supabase/migrations` — the browser talks to Supabase directly, Vercel only serves static JS.
 
 - Repo: `stefanruvceski/planning-poker` (private)
 - Vercel project: `stefans-projects-1fea5cda/planning-poker`

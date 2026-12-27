@@ -6,7 +6,7 @@ import type { Session } from "@supabase/supabase-js";
 import { BrandCodeScreen, LoginScreen, NotInvited, Splash } from "@/components/LoginScreens";
 import { randomSeed } from "@/config/seed";
 import { clearSession, readJson, writeJson } from "./storage";
-import { request, supabase } from "./supabase";
+import { request, retryLogin, supabase } from "./supabase";
 
 /** A tenant: one company's brand, straight from the `brands` table. */
 export interface Brand {
@@ -125,6 +125,7 @@ export function TenantProvider({ children }: { children: React.ReactNode }) {
     let timer: ReturnType<typeof setTimeout> | undefined;
     let active = true;
     const check = async (tries: number) => {
+      if (tries) retryLogin();
       const { data, error } = await supabase.auth.getSession();
       if (!active) return;
       if (data.session) setSession(data.session);

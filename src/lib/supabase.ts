@@ -40,6 +40,16 @@ if (typeof window !== "undefined") {
   });
 }
 
+/**
+ * The network is back: let the next request renew an expired login right away.
+ * After a failed refresh auth-js sends everything unauthenticated for a minute
+ * before it tries again, which would keep somebody who just opened their laptop
+ * out of the table for that minute. There is no public switch for it.
+ */
+export function retryLogin(): void {
+  (supabase.auth as unknown as { lastRefreshFailure: unknown }).lastRefreshFailure = null;
+}
+
 /** Fire an RPC that outlives the page (closing a tab). Best effort. */
 export function rpcOnExit(fn: string, args: Record<string, unknown>): void {
   if (!accessToken) return;
@@ -67,19 +77,25 @@ export class RequestError extends Error {
 
 const TIMEOUT_MS = 8000;
 
+type Query = PromiseLike<{ data: unknown; error: { message: string; code?: string } | null }> & {
+  abortSignal?: (signal: AbortSignal) => unknown;
+};
+
 /**
  * Run a query and get its data, or throw. A request that neither answers nor
  * fails (a laptop between two networks) is given up on after a few seconds, so
- * whoever called it can try again instead of waiting forever.
+ * whoever called it can try again instead of waiting forever. Given up means
+ * cancelled: a vote we stopped waiting for must not land after the next one.
  */
-export async function request<T>(
-  label: string,
-  query: PromiseLike<{ data: unknown; error: { message: string; code?: string } | null }>,
-  timeoutMs = TIMEOUT_MS
-): Promise<T> {
+export async function request<T>(label: string, query: Query, timeoutMs = TIMEOUT_MS): Promise<T> {
+  const controller = new AbortController();
+  query.abortSignal?.(controller.signal);
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new RequestError(label, "timed out")), timeoutMs);
+    timer = setTimeout(() => {
+      reject(new RequestError(label, "timed out"));
+      controller.abort();
+    }, timeoutMs);
   });
   try {
     const { data, error } = await Promise.race([query, timeout]);

@@ -93,8 +93,10 @@ function modernRoomApi(roomId: string, me: Identity, deckId: string): RoomApi {
   };
 }
 
-/** Remembered for the page's lifetime: does the database have migration 0005? */
-let legacy = false;
+/** Until when to assume the database doesn't have migration 0005. Asked again
+ *  now and then, so open tabs move over by themselves once it has run. */
+const RECHECK_MS = 5 * 60_000;
+let legacyUntil = 0;
 
 /**
  * The room API. Runs on the functions from migration 0005, and steps down to the
@@ -104,15 +106,19 @@ let legacy = false;
 export function createRoomApi(roomId: string, brandId: string, me: Identity, deckId: string): RoomApi {
   const modern = modernRoomApi(roomId, me, deckId);
   const old = legacyRoomApi(roomId, brandId, me, deckId);
+  let legacy = legacyUntil > Date.now();
   const pick = () => (legacy ? old : modern);
   return {
     sync: async (claim) => {
-      if (legacy) return old.sync(claim);
+      if (legacyUntil > Date.now()) return old.sync(claim);
       try {
-        return await modern.sync(claim);
+        const snapshot = await modern.sync(claim);
+        legacy = false;
+        return snapshot;
       } catch (e) {
         if (!isMissing(e)) throw e;
         legacy = true;
+        legacyUntil = Date.now() + RECHECK_MS;
         return old.sync(claim);
       }
     },
@@ -176,9 +182,9 @@ export function watchRoom(roomId: string, feed: RoomFeed): Watch {
       { event: "*", schema: "public", table: "participants", filter: `room_id=eq.${roomId}` },
       (p) => {
         if (!current()) return;
-        // Deletes are not filtered by the server and carry only the key: without
-        // this check, my old seat at another table being swept would remove me
-        // from this one.
+        // The filter covers deletes only as long as the table's replica identity
+        // says so. Checked here too, because getting it wrong means my old seat
+        // at another table being swept removes me from this one.
         const row = (p.eventType === "DELETE" ? p.old : p.new) as SeatRow;
         if (row.room_id !== roomId) return;
         if (p.eventType === "DELETE") feed.onSeatGone(row.player_id);

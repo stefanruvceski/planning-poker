@@ -93,7 +93,7 @@ function Table({ roomId }: { roomId: string }) {
       const { room, me } = live.current;
       // Holding a key down is one press, not thirty rounds.
       if (!me || !room.loaded || e.repeat || e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey) return;
-      const el = e.target as HTMLElement | null;
+      const el = e.target instanceof Element ? e.target : null;
       if (el?.closest("input, textarea, select, [contenteditable], dialog") || document.querySelector("dialog[open]")) return;
 
       if (e.key === "Enter" || e.key === " ") {

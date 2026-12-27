@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { createRoomApi, watchRoom } from "./roomApi";
 import { EMPTY_VIEW, RoomSession } from "./roomSession";
+import { retryLogin } from "./supabase";
 import type { Identity } from "./types";
 
 /** Tables this page is sitting at. A session that is merely being replaced (I
@@ -31,6 +32,7 @@ export function useRoom(roomId: string, me: Identity | null, brandId: string, ne
       me: identity,
       api: createRoomApi(roomId, brandId, identity, newRoomDeckId),
       watch: (feed) => watchRoom(roomId, feed),
+      onWake: retryLogin,
     });
     seated.set(roomId, (seated.get(roomId) ?? 0) + 1);
     s.start();

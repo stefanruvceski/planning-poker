@@ -77,6 +77,9 @@ const SYNC_POLLING_HIDDEN_MS = 12_000;
 /** A gap this long between two ticks means the computer was asleep. */
 const SLEPT_MS = 40_000;
 
+/** How long a click on a control keeps trying before it is dropped. */
+const ACT_PATIENCE_MS = 6_000;
+
 /** This tab only: my open vote, the round I was last paid for, and the recap. */
 const voteKey = (roomId: string) => `pp:${roomId}:myvote`;
 const paidKey = (roomId: string) => `pp:${roomId}:paidRev`;
@@ -90,6 +93,8 @@ interface Options {
   me: Identity;
   api: RoomApi;
   watch: (feed: RoomFeed) => Watch;
+  /** Called when the connection may just have come back. */
+  onWake?: () => void;
 }
 
 /**
@@ -222,6 +227,7 @@ export class RoomSession {
     // most of a minute to notice. Don't wait for that.
     if (Date.now() - this.lastTick > SLEPT_MS) this.watching?.restart();
     this.failures = 0;
+    this.o.onWake?.();
     void this.sync();
   };
 
@@ -377,7 +383,10 @@ export class RoomSession {
       if (open()) accepted = await this.guard(this.o.api.vote(rev, card));
     }
     if (accepted) {
-      // Reflect it now rather than when the change echoes back.
+      // Reflect it now rather than when the change echoes back - and don't let a
+      // snapshot that was read just before it say otherwise.
+      this.voteClicks++;
+      this.touched.add(this.o.me.id);
       const mine = this.seats.get(this.o.me.id);
       if (mine && this.room?.rev === rev)
         this.seats = new Map(this.seats).set(mine.player_id, { ...mine, has_voted: card !== null, voted_rev: rev });
@@ -428,6 +437,7 @@ export class RoomSession {
     const room = this.room;
     if (!room || this.acting || !allowed(room)) return;
     this.acting = true;
+    const giveUpAt = Date.now() + ACT_PATIENCE_MS;
     try {
       for (let tries = 0; !this.stopped && this.room?.rev === room.rev; tries++) {
         try {
@@ -436,7 +446,7 @@ export class RoomSession {
           else await this.sync();
           break;
         } catch {
-          if (tries === 3) break;
+          if (Date.now() > giveUpAt) break;
           await sleep(400 * 2 ** tries);
           if (this.room && !allowed(this.room)) break; // it did get through
         }

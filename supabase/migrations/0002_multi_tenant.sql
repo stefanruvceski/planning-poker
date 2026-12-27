@@ -14,6 +14,13 @@
 -- A user's brand is resolved live from brand_members by their email
 -- (current_brand()); everything they can see or touch is scoped to it.
 
+-- Guard: running this again later would undo what newer migrations changed.
+do $$ begin
+  if exists (select 1 from information_schema.columns where table_schema = 'public' and table_name = 'brands' and column_name = 'join_code') then
+    raise exception '0002 has already been superseded by 0004: running it again would expose the team codes. Nothing was changed.';
+  end if;
+end $$;
+
 -- ------------------------------------------------------------------ tables ---
 
 create table if not exists public.brands (

@@ -1,53 +1,84 @@
 # Supabase setup
 
-Room state lives in Postgres now (not in the realtime channel), so there is a
-single source of truth every client reconciles against. That is what fixes the
-reveal desync where one client's dropped socket left the two sides disagreeing
-about the round.
+The room state lives in Postgres, the single source of truth every client
+reconciles against. Realtime streams the changes; a sync every few seconds
+repairs whatever the stream missed.
 
-## One-time: run the migration
+## Migrations
 
-Apply `migrations/0001_state_in_postgres.sql` to your project. Either:
+Run each file in `migrations/` **once, in order**: Supabase Dashboard → SQL
+Editor → paste the whole file → Run (or `supabase db push`).
 
-**A. Dashboard (simplest)**
-1. Supabase Dashboard → your project → **SQL Editor**.
-2. Paste the whole contents of `migrations/0001_state_in_postgres.sql`.
-3. **Run**. It is idempotent — safe to run again.
+| File | What it does |
+|------|--------------|
+| `0001` | rooms, participants, votes |
+| `0002` | brands, login, per-brand isolation |
+| `0003` | presence on the server clock |
+| `0004` | guests with a team code |
+| `0005` | seats that survive a lost connection, safe tenants, quiet realtime |
 
-**B. Supabase CLI**
-```bash
-supabase db push        # or: supabase db execute -f supabase/migrations/0001_state_in_postgres.sql
+Only `0005` may be run again. The older ones refuse once something newer is in
+place: re-running `0001` used to hand every table to people who aren't signed in.
+Don't re-run the `seeds/` on a live project either - they overwrite the brand's
+teams and logo and move the listed emails to that brand.
+
+`0005` can be applied while people are playing. Tabs on the previous version of
+the app keep working against it, and the current app works without it (see
+`src/lib/legacyRoomApi.ts`), so deploying and migrating need no coordination.
+
+### Before and after 0005
+
+Until `0005` is in, anyone who can sign in - guests included - can assign
+themselves to any brand. After applying it, check who is in without an invite:
+
+```sql
+select p.user_id, p.brand_id, p.display_name, p.created_at
+from profiles p join auth.users u on u.id = p.user_id
+where p.brand_id is not null order by p.created_at;
 ```
 
-The script creates the tables, the RLS policies, the `revealed_votes()` function,
-and adds `rooms` + `participants` to the realtime publication. You do **not** need
-to toggle anything by hand in the dashboard afterwards.
+If anybody there is unknown, clear their `brand_id` and change that brand's
+`join_code`; everyone else keeps their access.
 
-## What it creates
+## Tables
 
-| Table          | Realtime | Who can read                          | Purpose |
-|----------------|----------|---------------------------------------|---------|
-| `rooms`        | on       | anyone                                | authoritative round state (`revealed`, `rev`, `story`, `deck_id`, `deadline`) |
-| `participants` | on       | anyone                                | who's at the table — **no vote value**, so it's safe to stream |
-| `votes`        | **off**  | **nobody directly** — only via RPC    | the actual estimates |
+| Table | Realtime | Who can read | Purpose |
+|-------|----------|--------------|---------|
+| `rooms` | on | the brand | round state. `results` holds the cards, and is null until the reveal |
+| `participants` | on | the brand | who's at the table, `has_voted`, chips, `away` - **no vote value** |
+| `votes` | **off** | **nobody** | the estimates |
+| `seat_beats` | **off** | nobody | last sign of life per seat |
+| `seat_memory` | off | nobody | what a vacated seat was worth, for 12 hours |
+| `join_attempts` | off | nobody | wrong team codes in the last hour |
+| `brands` | off | own brand, without `join_code` | name, logo, teams |
+| `brand_members` | off | nobody | the invite list |
+| `profiles` | off | own row; `brand_id` is not writable | display name, avatar |
 
-`revealed_votes(room_id)` is the *only* way a client reads vote values, and it
-returns them only once the room is revealed (and only for the current round).
-That is what keeps an estimate hidden until the reveal — enforced by the
-database, not just the client.
+Clients write through functions (`sync_room`, `cast_vote`, `reveal_room`, ...),
+which check the brand, the round and the seat. The database copies the votes into
+`rooms.results` in the same statement that reveals the round, so the reveal and
+its values are one change.
 
-## Security note
+## Life of a seat
 
-There is no auth in the MVP, so the anon (publishable) key does everything — the
-same trust model as before, where any client could publish anything into the
-channel. The invariant that matters — a vote is unreadable before the reveal —
-holds because `votes` has no select grant and no select policy; the gated RPC is
-the only door in. When auth arrives, tighten the write policies to
-`auth.uid()`-scoped rows.
+- Every `sync_room` is a sign of life: every 15s while live, from a worker so
+  that background tabs aren't slowed down.
+- 45s of silence: `away`. Still seated, vote still counts, nobody waits for it.
+- 5 minutes: the seat is freed. Coming back within 12 hours restores the chips,
+  within 10 minutes the seating order too.
+- Closing the tab: freed after 20s, which is what makes a refresh invisible.
+- Walking back to the lobby: freed at once.
 
-## Housekeeping
+There is no cron; whoever is at the table does the sweeping. Two things never
+clean themselves up: rows of rooms nobody visits, and anonymous users.
 
-Seats are swept when a client stops sending its ~12s heartbeat (a crashed tab is
-gone after ~40s; a clean close frees its seat immediately). No cron needed — any
-online client does the sweep. Rows for rooms nobody visits just sit there
-harmlessly; delete old ones whenever you like.
+## Checks
+
+`tests/reliable_seats.sql` exercises the rules above, including every way around
+them we know of, and rolls back. Run it against a **local** database:
+
+```bash
+supabase start      # with the migrations applied
+psql postgresql://postgres:postgres@127.0.0.1:54322/postgres \
+  -v ON_ERROR_STOP=1 -f supabase/tests/reliable_seats.sql
+```

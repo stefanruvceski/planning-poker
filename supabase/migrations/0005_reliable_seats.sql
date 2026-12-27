@@ -331,6 +331,9 @@ create or replace function public.leave_room(p_room_id text, p_now boolean defau
 language plpgsql security definer set search_path = public, pg_temp as $$
 begin
   if p_now then
+    -- Same order of locks as the sweep: the beat first, then the seat.
+    perform 1 from public.seat_beats
+      where room_id = p_room_id and player_id = auth.uid()::text for update;
     delete from public.participants where room_id = p_room_id and player_id = auth.uid()::text;
   else
     update public.seat_beats set leaving_at = now()

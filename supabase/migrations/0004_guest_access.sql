@@ -21,6 +21,13 @@
 --
 -- Requires "Anonymous sign-ins" enabled in Supabase Auth settings.
 
+-- Guard: running this again later would undo what newer migrations changed.
+do $$ begin
+  if to_regclass('public.seat_beats') is not null then
+    raise exception '0004 has already been superseded by 0005. Nothing was changed.';
+  end if;
+end $$;
+
 -- ------------------------------------------------------------------ schema ---
 
 alter table public.brands    add column if not exists join_code text;
