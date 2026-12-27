@@ -60,6 +60,17 @@ export const DECKS: Record<string, Deck> = {
   },
 };
 
+/** "?" and the coffee break: played like a card, but not an opinion on the size. */
+const NO_ESTIMATE = new Set(["?", "☕"]);
+export const isEstimate = (card: string): boolean => !NO_ESTIMATE.has(card);
+
+/** What a card is worth in the average, or null if it has no number (M, ?, ☕). */
+export function cardValue(deck: Deck, card: string): number | null {
+  if (deck.nonNumeric?.includes(card)) return null;
+  const n = deck.values?.[card] ?? Number(card);
+  return Number.isFinite(n) ? n : null;
+}
+
 /** Deck used by the default table */
 export const DEFAULT_DECK_ID = "days";
 

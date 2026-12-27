@@ -1,10 +1,12 @@
-"use client";
-
+import { memo } from "react";
 import { avatarUrl } from "@/config/avatars";
 import type { Player } from "@/lib/types";
 
 interface Props {
   player: Player;
+  /** The tally to show; held back during a reveal so it doesn't name the winner
+   *  before the cards do. */
+  chips: number;
   isMe: boolean;
   /** The one running the table - dealer button sits with them. */
   isDealer: boolean;
@@ -17,23 +19,24 @@ interface Props {
 }
 
 /** Avatar + name plate, in the style of the old Zynga seat. */
-export default function Seat({ player, isMe, isDealer, showResults, isLeader, wonRound }: Props) {
+function Seat({ player, chips, isMe, isDealer, showResults, isLeader, wonRound }: Props) {
   const spectator = player.role === "spectator";
+  const ready = player.hasVoted && !spectator;
 
   return (
-    <div className="flex w-16 flex-col items-center sm:w-28">
+    <div className={`seat ${player.away ? "seat-away" : ""}`} title={player.away ? `${player.name} lost connection` : player.name}>
       <div className="relative">
         <img
           src={avatarUrl(player.avatarSeed)}
-          alt={player.name}
-          className={`h-11 w-11 rounded-full object-cover sm:h-16 sm:w-16 ${
-            spectator ? "opacity-60 shadow-[0_0_0_3px_#64748b]" : "chip-ring"
-          } ${player.hasVoted && !spectator ? "glow-turn" : ""}`}
+          alt=""
+          className={`seat-avatar rounded-full object-cover ${
+            spectator ? "opacity-60 shadow-[0_0_0_3px_#64748b]" : ready ? "glow-turn" : "chip-ring"
+          }`}
         />
         {isDealer && (
           <span
             title="Dealer - runs the round"
-            className="dealer-button absolute -right-1.5 -top-1 flex h-5 w-5 items-center justify-center rounded-full text-[10px] font-black text-slate-900 sm:h-6 sm:w-6 sm:text-[11px]"
+            className="dealer-button absolute -right-1.5 -top-1 flex h-5 w-5 items-center justify-center rounded-full text-[10px] font-black text-slate-900"
           >
             D
           </span>
@@ -41,36 +44,40 @@ export default function Seat({ player, isMe, isDealer, showResults, isLeader, wo
       </div>
 
       <div
-        className={`mt-1.5 w-full truncate rounded-md px-2 py-0.5 text-center text-xs font-bold ${
+        className={`seat-name w-full truncate rounded-md px-1.5 text-center font-bold ${
           isMe ? "name-plate-me text-black" : "name-plate text-white"
         }`}
       >
         {player.name}
       </div>
 
-      {spectator ? (
-        <div className="mt-1 rounded-full border border-white/20 bg-white/10 px-2 py-[1px] text-[9px] font-bold uppercase tracking-wider text-white/70">
-          Spectator
-        </div>
-      ) : (
-        <>
-          {/* The chip count, exactly where the old table kept it. */}
-          <div
-            className={`table-label mt-0.5 flex items-center gap-1 text-sm font-extrabold transition-transform ${
-              wonRound ? "scale-125 text-emerald-300" : "text-gold"
-            }`}
-          >
-            {isLeader && <span title="Closest so far">👑</span>}
-            <span className="chip chip-gold-mini" />
-            {player.chips}
-          </div>
-          {!showResults && (
-            <div className="table-label text-[10px] text-white/55">
-              {player.hasVoted ? "Ready" : "Thinking…"}
-            </div>
-          )}
-        </>
-      )}
+      <div className="seat-info table-label">
+        {spectator ? (
+          <span className="rounded-full border border-white/20 bg-white/10 px-1.5 text-[9px] font-bold uppercase tracking-wide text-white/70">
+            {player.away ? "Away" : "Spectator"}
+          </span>
+        ) : (
+          <>
+            {/* The chip count, exactly where the old table kept it. */}
+            <span
+              className={`flex items-center gap-1 text-sm font-extrabold transition-transform ${
+                wonRound ? "scale-125 text-emerald-300" : "text-gold"
+              }`}
+            >
+              {isLeader && <span title="Most chips so far">👑</span>}
+              <span className="chip chip-gold-mini" />
+              {chips}
+            </span>
+            {(player.away || !showResults) && (
+              <span className={`seat-status text-[10px] ${player.away ? "font-bold text-amber-300" : "text-white/55"}`}>
+                {player.away ? "Away" : player.hasVoted ? "Ready" : "Thinking…"}
+              </span>
+            )}
+          </>
+        )}
+      </div>
     </div>
   );
 }
+
+export default memo(Seat);

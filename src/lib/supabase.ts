@@ -8,11 +8,11 @@ if (!url || !key) {
 }
 
 /**
- * Postgres + Realtime, no auth for the MVP. The room state lives in the database
- * (rooms / participants / votes - see supabase/migrations), which is the single
- * source of truth every client reconciles against; Realtime just streams row
- * changes so the table stays live. The publishable key is meant to live in the
- * browser, and RLS keeps a vote value unreadable until the round is revealed.
+ * Postgres + Realtime + login. The room state lives in the database (see
+ * supabase/migrations), the single source of truth every client reconciles
+ * against; Realtime just streams row changes so the table stays live. The
+ * publishable key is meant to live in the browser: RLS decides what a signed-in
+ * user can reach, and keeps a vote unreadable until the round is revealed.
  *
  * Cached on globalThis so there is exactly ONE client - and therefore one
  * WebSocket - for the whole app. Without this, dev Fast Refresh re-evaluates
@@ -23,9 +23,69 @@ const globalForSupabase = globalThis as unknown as { __ppSupabase?: SupabaseClie
 export const supabase =
   globalForSupabase.__ppSupabase ??
   (globalForSupabase.__ppSupabase = createClient(url, key, {
-    // The app requires login now: keep the session so a refresh stays signed in,
-    // refresh the token in the background, and pick up the magic-link session
-    // from the URL when the user lands back on the page.
+    // Keep the session so a refresh stays signed in, refresh the token in the
+    // background, and pick up the magic-link session from the URL.
     auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: true },
-    realtime: { params: { eventsPerSecond: 20 } },
+    // The socket's keep-alive runs in a worker, so a background tab - whose own
+    // timers the browser slows to one a minute - doesn't lose the connection.
+    realtime: { worker: true },
   }));
+
+/** The current access token, kept at hand for a request made while the page is
+ *  closing, when there is no time left to ask for it. */
+let accessToken: string | null = null;
+if (typeof window !== "undefined") {
+  supabase.auth.onAuthStateChange((_event, session) => {
+    accessToken = session?.access_token ?? null;
+  });
+}
+
+/** Fire an RPC that outlives the page (closing a tab). Best effort. */
+export function rpcOnExit(fn: string, args: Record<string, unknown>): void {
+  if (!accessToken) return;
+  try {
+    void fetch(`${url}/rest/v1/rpc/${fn}`, {
+      method: "POST",
+      keepalive: true,
+      headers: { apikey: key!, Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json" },
+      body: JSON.stringify(args),
+    }).catch(() => {});
+  } catch {
+    // The seat is freed by the sweep instead.
+  }
+}
+
+export class RequestError extends Error {
+  constructor(
+    label: string,
+    message: string,
+    readonly code?: string
+  ) {
+    super(`${label}: ${message}`);
+  }
+}
+
+const TIMEOUT_MS = 8000;
+
+/**
+ * Run a query and get its data, or throw. A request that neither answers nor
+ * fails (a laptop between two networks) is given up on after a few seconds, so
+ * whoever called it can try again instead of waiting forever.
+ */
+export async function request<T>(
+  label: string,
+  query: PromiseLike<{ data: unknown; error: { message: string; code?: string } | null }>,
+  timeoutMs = TIMEOUT_MS
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new RequestError(label, "timed out")), timeoutMs);
+  });
+  try {
+    const { data, error } = await Promise.race([query, timeout]);
+    if (error) throw new RequestError(label, error.message, error.code);
+    return data as T;
+  } finally {
+    clearTimeout(timer);
+  }
+}

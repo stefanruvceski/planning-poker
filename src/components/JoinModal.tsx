@@ -1,26 +1,37 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { avatarUrl, randomSeed } from "@/config/avatars";
+import { avatarUrl } from "@/config/avatars";
+import { randomSeed } from "@/config/seed";
 import type { PlayerRole } from "@/lib/types";
+import Modal from "./Modal";
+
+export interface SeatChoice {
+  name: string;
+  role: PlayerRole;
+  avatarSeed: string;
+}
 
 interface Props {
   roomName: string;
-  /** Prefill from the signed-in profile so the name/avatar carry across rooms. */
-  initialName?: string;
-  initialAvatarSeed?: string;
-  onJoin: (data: { name: string; role: PlayerRole; avatarSeed: string }) => void;
+  /** Prefill from my current seat, or from the profile so it carries across rooms. */
+  initial: { name: string; avatarSeed: string; role: PlayerRole };
+  /** Already seated and changing something, rather than sitting down. */
+  seated: boolean;
+  onJoin: (data: SeatChoice) => void;
+  /** Keep the seat as it is, or go back to the lobby. */
+  onCancel: () => void;
 }
 
-export default function JoinModal({ roomName, initialName = "", initialAvatarSeed = "", onJoin }: Props) {
-  const [name, setName] = useState(initialName);
-  const [spectator, setSpectator] = useState(false);
+export default function JoinModal({ roomName, initial, seated, onJoin, onCancel }: Props) {
+  const [name, setName] = useState(initial.name);
+  const [spectator, setSpectator] = useState(initial.role === "spectator");
   // Seed is generated on the client only - otherwise SSR and client render
   // different avatars and React reports a hydration mismatch.
-  const [seed, setSeed] = useState(initialAvatarSeed);
+  const [seed, setSeed] = useState(initial.avatarSeed);
   useEffect(() => {
-    if (!initialAvatarSeed) setSeed(randomSeed());
-  }, [initialAvatarSeed]);
+    if (!initial.avatarSeed) setSeed(randomSeed());
+  }, [initial.avatarSeed]);
 
   const submit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -29,17 +40,14 @@ export default function JoinModal({ roomName, initialName = "", initialAvatarSee
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm">
-      <form
-        onSubmit={submit}
-        className="w-[92vw] max-w-[360px] rounded-2xl border border-white/10 bg-gradient-to-b from-[#252b38] to-[#151922] p-6 shadow-2xl"
-      >
-        <h2 className="text-center text-xl font-extrabold">Take a seat</h2>
+    <Modal label={seated ? "Change your seat" : "Take a seat"} onClose={seated ? onCancel : undefined} className="w-[92vw] max-w-[360px]">
+      <form onSubmit={submit} className="p-6">
+        <h2 className="text-center text-xl font-extrabold">{seated ? "Change your seat" : "Take a seat"}</h2>
         <p className="mt-1 text-center text-xs text-white/50">{roomName}</p>
 
-        <div className="mt-5 flex flex-col items-center gap-2">
+        <div className="mt-4 flex flex-col items-center gap-2">
           <div className="chip-ring h-20 w-20 overflow-hidden rounded-full bg-black/30">
-            {seed && <img src={avatarUrl(seed)} alt="avatar" className="h-full w-full" />}
+            {seed && <img src={avatarUrl(seed)} alt="Your avatar" className="h-full w-full" />}
           </div>
           <button
             type="button"
@@ -51,39 +59,46 @@ export default function JoinModal({ roomName, initialName = "", initialAvatarSee
         </div>
 
         <input
-          autoFocus
+          data-autofocus
+          aria-label="Your name"
           value={name}
           onChange={(e) => setName(e.target.value)}
           placeholder="Your name"
           maxLength={20}
-          className="mt-5 w-full rounded-lg border border-white/10 bg-black/40 px-3 py-2.5 text-center outline-none focus:border-gold"
+          className="mt-4 w-full rounded-lg border border-white/10 bg-black/40 px-3 py-2.5 text-center outline-none focus:border-gold"
         />
 
-        <label className="mt-4 flex cursor-pointer items-center justify-between rounded-lg bg-black/30 px-3 py-2.5">
+        {/* A real checkbox under the switch: the whole row toggles it, and so
+            does the keyboard. */}
+        <label className="mt-4 flex cursor-pointer items-center justify-between rounded-lg bg-black/30 px-3 py-2.5 focus-within:ring-2 focus-within:ring-gold/60">
           <span className="text-sm">
             Join as spectator
-            <span className="block text-[11px] text-white/45">watch only, no voting (e.g. PM)</span>
+            <span className="block text-[11px] text-white/45">runs the session, doesn&rsquo;t vote (e.g. PM)</span>
           </span>
+          <input
+            type="checkbox"
+            role="switch"
+            checked={spectator}
+            onChange={(e) => setSpectator(e.target.checked)}
+            className="peer sr-only"
+          />
           <span
-            onClick={() => setSpectator((v) => !v)}
-            className={`relative h-6 w-11 rounded-full transition ${spectator ? "bg-emerald-500" : "bg-slate-600"}`}
-          >
-            <span
-              className={`absolute top-0.5 h-5 w-5 rounded-full bg-white transition-all ${
-                spectator ? "left-[22px]" : "left-0.5"
-              }`}
-            />
-          </span>
+            aria-hidden="true"
+            className="relative h-6 w-11 shrink-0 rounded-full bg-slate-600 transition after:absolute after:left-0.5 after:top-0.5 after:h-5 after:w-5 after:rounded-full after:bg-white after:transition-transform peer-checked:bg-emerald-500 peer-checked:after:translate-x-5"
+          />
         </label>
 
         <button
           type="submit"
           disabled={!name.trim()}
-          className="mt-5 w-full rounded-lg bg-gold py-3 font-extrabold text-black transition hover:brightness-110 active:scale-95 disabled:opacity-40"
+          className="mt-4 w-full rounded-lg bg-gold py-3 font-extrabold text-black transition hover:brightness-110 active:scale-95 disabled:opacity-40"
         >
-          Join table
+          {seated ? "Save" : "Join table"}
+        </button>
+        <button type="button" onClick={onCancel} className="mt-3 w-full text-xs text-white/45 underline transition hover:text-white">
+          {seated ? "cancel" : "back to the lobby"}
         </button>
       </form>
-    </div>
+    </Modal>
   );
 }

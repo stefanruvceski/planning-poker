@@ -1,17 +1,7 @@
-import { DEFAULT_DECK_ID } from "./decks";
-
-/**
- * Table settings. The deck is still code-defined here; the team list is no longer
- * - it now lives per brand in the database (see the `brands` table).
- */
-export const ROOM_CONFIG = {
-  deckId: DEFAULT_DECK_ID,
-};
-
 /**
  * A room id is brand-qualified, so two brands can both have a "platform" table
  * without colliding: `<brandId>__<slug>` (e.g. `tma__identity-payments`). The
- * URL is /room/<that>.
+ * URL is /room/<that>. Which teams a brand lists lives in the `brands` table.
  */
 const ROOM_SEP = "__";
 
@@ -25,13 +15,47 @@ export function parseRoomId(id: string): { brandId: string; slug: string } {
   return { brandId: id.slice(0, i), slug: id.slice(i + ROOM_SEP.length) };
 }
 
-/** URL-safe slug from a free-text team or room name. */
+/** Letters that don't come apart into a base letter plus an accent. */
+const LETTERS: Record<string, string> = {
+  đ: "dj", ł: "l", ø: "o", ß: "ss", æ: "ae", œ: "oe",
+  а: "a", б: "b", в: "v", г: "g", д: "d", ђ: "dj", е: "e", ж: "z", з: "z", и: "i",
+  ј: "j", к: "k", л: "l", љ: "lj", м: "m", н: "n", њ: "nj", о: "o", п: "p", р: "r",
+  с: "s", т: "t", ћ: "c", у: "u", ф: "f", х: "h", ц: "c", ч: "c", џ: "dz", ш: "s",
+};
+
+/**
+ * URL-safe slug from a free-text team or room name. "Plaćanja" and "Плаћања" are
+ * both `placanja`. A name in a script we can't spell out still gets a slug of
+ * its own rather than sharing an empty one with every other such name.
+ */
 export function slugifyRoom(name: string): string {
-  return name
-    .trim()
-    .toLowerCase()
+  const slug = [...name.trim().toLowerCase()]
+    .map((c) => LETTERS[c] ?? c)
+    .join("")
+    .normalize("NFKD")
+    .replace(/\p{M}/gu, "")
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-+|-+$/g, "");
+  if (slug || !/[\p{L}\p{N}]/u.test(name)) return slug;
+  let hash = 0;
+  for (const c of name.trim().toLowerCase()) hash = (hash * 31 + c.codePointAt(0)!) >>> 0;
+  return `table-${hash.toString(36)}`;
+}
+
+/**
+ * The one true id behind whatever was typed or pasted: `Sandbox`, `Ruvceski__Sandbox`
+ * and `ruvceski__sandbox%20` are the same table, not three with the same label.
+ * A link without a brand means a table of the reader's own.
+ */
+export function canonicalRoomId(raw: string, myBrandId: string): string {
+  let id = raw;
+  try {
+    id = decodeURIComponent(raw);
+  } catch {
+    // A stray % - use it as it is.
+  }
+  const { brandId, slug } = parseRoomId(id.trim());
+  return makeRoomId(brandId.toLowerCase() || myBrandId, slugifyRoom(slug) || "default");
 }
 
 /**

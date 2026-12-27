@@ -1,9 +1,12 @@
 "use client";
 
-import { createContext, useCallback, useContext, useEffect, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
+import { useRouter } from "next/navigation";
 import type { Session } from "@supabase/supabase-js";
-import { randomSeed } from "@/config/avatars";
-import { supabase } from "./supabase";
+import { BrandCodeScreen, LoginScreen, NotInvited, Splash } from "@/components/LoginScreens";
+import { randomSeed } from "@/config/seed";
+import { clearSession, readJson, writeJson } from "./storage";
+import { request, supabase } from "./supabase";
 
 /** A tenant: one company's brand, straight from the `brands` table. */
 export interface Brand {
@@ -13,20 +16,18 @@ export interface Brand {
   teams: string[];
 }
 
-/** The signed-in user's profile row (display prefs only; brand lives in
- *  brand_members and is resolved live). */
+/** The signed-in user's display prefs. The brand is resolved separately, live. */
 export interface Profile {
-  user_id: string;
   display_name: string | null;
   avatar_seed: string | null;
 }
 
 interface TenantValue {
-  session: Session;
+  userId: string;
   brand: Brand;
   profile: Profile;
   /** Update my display name / avatar (persists to the profiles table). */
-  updateProfile: (patch: { display_name?: string; avatar_seed?: string }) => Promise<void>;
+  updateProfile: (patch: Partial<Profile>) => void;
   signOut: () => Promise<void>;
 }
 
@@ -44,91 +45,192 @@ type Phase =
   | { step: "signedOut" }
   | { step: "notInvited"; email: string }
   | { step: "needCode" }
-  | { step: "ready"; brand: Brand; profile: Profile };
+  | { step: "ready"; userId: string; brand: Brand; profile: Profile };
+
+/** The last tenant seen on this device, so a refresh is back at the table at
+ *  once instead of after three requests. Only a picture for the UI: what anyone
+ *  can actually read or write is decided by the database on every request. */
+const TENANT_KEY = "pp:tenant";
+/** Where a magic link should lead back to; the link itself only knows "/". */
+const RETURN_KEY = "pp:returnTo";
+const RETURN_FOR_MS = 60 * 60 * 1000;
+
+type Ready = Extract<Phase, { step: "ready" }>;
+
+/** Look up who this account belongs to. Throws when the answer isn't known -
+ *  only an actual "no" from the database returns a phase without a brand. */
+async function resolveTenant(session: Session): Promise<Phase> {
+  const guest = !!session.user.is_anonymous;
+  const email = session.user.email ?? "";
+  const brandId =
+    (await request<string | null>(
+      "bootstrap_profile",
+      // A guest has no email to take a name from; the join form asks for one.
+      supabase.rpc("bootstrap_profile", { p_display_name: email.split("@")[0], p_avatar_seed: randomSeed() })
+    )) ??
+    // Before migration 0005 the call above didn't know about guests.
+    (guest ? await request<string | null>("current_brand", supabase.rpc("current_brand")) : null);
+  // An anonymous session has no invite to fall back on, so it needs the code.
+  const no: Phase = guest ? { step: "needCode" } : { step: "notInvited", email };
+  if (!brandId) return no;
+
+  const [brand, profile] = await Promise.all([
+    request<Brand | null>(
+      "brand",
+      supabase.from("brands").select("id, name, logo_url, teams").eq("id", brandId).maybeSingle()
+    ),
+    request<Profile | null>(
+      "profile",
+      supabase.from("profiles").select("display_name, avatar_seed").eq("user_id", session.user.id).maybeSingle()
+    ),
+  ]);
+  if (!brand) return no;
+  return {
+    step: "ready",
+    userId: session.user.id,
+    brand,
+    profile: profile ?? { display_name: null, avatar_seed: null },
+  };
+}
 
 /**
- * Gates the whole app behind a magic-link login and resolves the caller's brand.
- * Renders the login screen, a "not invited" notice, or - once a brand is known -
- * its children with the tenant in context. Login is required for everyone; the
- * brand comes from the account (the email's invite), never from the URL.
+ * Gates the whole app behind a login and resolves the caller's brand. Renders
+ * the login screen, a "not invited" notice, or - once a brand is known - its
+ * children with the tenant in context. The brand comes from the account (its
+ * invite or team code), never from the URL.
+ *
+ * Once somebody is in, they stay in: a failed request is retried quietly and
+ * never mistaken for "not invited". Signing out, or the database saying no, are
+ * the only ways back to the login screen.
  */
 export function TenantProvider({ children }: { children: React.ReactNode }) {
+  const router = useRouter();
   const [session, setSession] = useState<Session | null | undefined>(undefined);
   const [phase, setPhase] = useState<Phase>({ step: "loading" });
-  // Bumped to force a brand re-resolution without a fresh sign-in - e.g. right
-  // after a guest binds themselves with a team code.
-  const [resolveNonce, setResolveNonce] = useState(0);
+  const [trouble, setTrouble] = useState(false);
+  const [guest, setGuest] = useState(false);
+  // Bumped to look the brand up again without a fresh sign-in - e.g. right after
+  // a guest used a team code.
+  const [attempt, setAttempt] = useState(0);
+  const retry = useCallback(() => setAttempt((n) => n + 1), []);
+
+  // Pick up where this device left off, before the network has its say.
+  useEffect(() => {
+    const known = readJson<Ready>("local", TENANT_KEY);
+    if (known?.userId && known.brand?.id && known.profile) setPhase({ ...known, step: "ready" });
+  }, []);
 
   // Track the auth session (and the magic-link one detected on the URL).
   useEffect(() => {
-    supabase.auth.getSession().then(({ data }) => setSession(data.session));
-    const { data: sub } = supabase.auth.onAuthStateChange((_e, s) => setSession(s));
-    return () => sub.subscription.unsubscribe();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let active = true;
+    const check = async (tries: number) => {
+      const { data, error } = await supabase.auth.getSession();
+      if (!active) return;
+      if (data.session) setSession(data.session);
+      // "Couldn't refresh right now" is not "signed out".
+      else if (error && (error.name === "AuthRetryableFetchError" || (error.status ?? 0) >= 500)) {
+        setTrouble(true);
+        timer = setTimeout(() => void check(tries + 1), Math.min(1000 * 2 ** tries, 10_000));
+      } else setSession(null);
+    };
+    void check(0);
+    const { data: sub } = supabase.auth.onAuthStateChange((event, s) => {
+      if (s) setSession(s);
+      else if (event === "SIGNED_OUT") setSession(null);
+    });
+    return () => {
+      active = false;
+      clearTimeout(timer);
+      sub.subscription.unsubscribe();
+    };
   }, []);
 
-  // Once signed in, make sure a profile exists (binding the email to its brand)
-  // and load that brand.
+  // Look the tenant up once per account - not per session object, which auth-js
+  // replaces on every token refresh and every return to the tab.
+  const userId = session?.user.id;
   useEffect(() => {
     if (session === undefined) return; // still checking
     if (session === null) {
+      writeJson("local", TENANT_KEY, null);
       setPhase({ step: "signedOut" });
       return;
     }
-    let cancelled = false;
-    (async () => {
-      const email = session.user.email ?? "";
-      const fallbackName = email.split("@")[0] || "Player";
-      const { data: brandId, error } = await supabase.rpc("bootstrap_profile", {
-        p_display_name: fallbackName,
-        p_avatar_seed: randomSeed(),
-      });
-      if (cancelled) return;
-      if (error || !brandId) {
-        // An anonymous (guest) session has no email invite to fall back on, so
-        // send them to the team-code screen instead of the "not invited" notice.
-        setPhase(session.user.is_anonymous ? { step: "needCode" } : { step: "notInvited", email });
-        return;
+    // Somebody else's cached tenant must not show for this account.
+    setPhase((p) => (p.step === "ready" && p.userId !== session.user.id ? { step: "loading" } : p));
+
+    let active = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const look = async (tries: number) => {
+      try {
+        const next = await resolveTenant(session);
+        if (!active) return;
+        setTrouble(false);
+        setPhase(next);
+        writeJson("local", TENANT_KEY, next.step === "ready" ? next : null);
+      } catch (e) {
+        if (!active) return;
+        console.warn("[pp]", e instanceof Error ? e.message : e);
+        setTrouble(true);
+        timer = setTimeout(() => void look(tries + 1), Math.min(1000 * 2 ** tries, 15_000));
       }
-      const [{ data: brand }, { data: profile }] = await Promise.all([
-        supabase.from("brands").select("id, name, logo_url, teams").eq("id", brandId).maybeSingle(),
-        supabase.from("profiles").select("user_id, display_name, avatar_seed").eq("user_id", session.user.id).maybeSingle(),
-      ]);
-      if (cancelled) return;
-      if (!brand || !profile) {
-        setPhase({ step: "notInvited", email });
-        return;
-      }
-      setPhase({ step: "ready", brand: brand as Brand, profile: profile as Profile });
-    })();
-    return () => {
-      cancelled = true;
     };
-  }, [session, resolveNonce]);
+    void look(0);
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
+    // `session` is read, but only its user decides when to look again.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [userId, session === null, session === undefined, attempt]);
 
   const signOut = useCallback(async () => {
-    await supabase.auth.signOut();
+    setGuest(false);
+    clearSession("pp:");
+    // This device only: signing out here shouldn't drop me from my phone.
+    await supabase.auth.signOut({ scope: "local" });
   }, []);
 
   const updateProfile = useCallback(
-    async (patch: { display_name?: string; avatar_seed?: string }) => {
-      if (!session) return;
-      await supabase.from("profiles").update(patch).eq("user_id", session.user.id);
-      setPhase((p) => (p.step === "ready" ? { ...p, profile: { ...p.profile, ...patch } } : p));
+    (patch: Partial<Profile>) => {
+      setPhase((p) => {
+        if (p.step !== "ready") return p;
+        const next = { ...p, profile: { ...p.profile, ...patch } };
+        writeJson("local", TENANT_KEY, next);
+        return next;
+      });
+      if (userId)
+        request("save profile", supabase.from("profiles").update(patch).eq("user_id", userId)).catch((e) =>
+          console.warn("[pp]", e.message)
+        );
     },
-    [session]
+    [userId]
   );
+
+  const ready = phase.step === "ready" ? phase : null;
+  const brandName = ready?.brand.name;
+  const logo = ready?.brand.logo_url;
+
+  // A magic link always lands on "/"; carry on to the table it was asked for.
+  useEffect(() => {
+    if (!brandName) return;
+    const back = readJson<{ path: string; at: number }>("local", RETURN_KEY);
+    if (!back) return;
+    writeJson("local", RETURN_KEY, null);
+    const fresh = Date.now() - back.at < RETURN_FOR_MS;
+    if (fresh && back.path.startsWith("/room/") && window.location.pathname === "/") router.replace(back.path);
+  }, [brandName, router]);
 
   // Reflect the tenant in the browser tab: the brand's logo as the favicon and
   // its name in the title. A brand with no logo keeps the default app icon
   // (app/icon.svg). Cleaned up on sign-out / brand change so the default returns.
   useEffect(() => {
-    if (phase.step !== "ready") return;
+    if (!brandName) return;
     const prevTitle = document.title;
-    document.title = `${phase.brand.name} · Planning Poker`;
+    document.title = `${brandName} · Planning Poker`;
 
-    const href = phase.brand.logo_url;
     let restore: (() => void) | undefined;
-    if (href) {
+    if (logo) {
       // Swap the favicon by REMOVING the icon links Next rendered and adding a
       // fresh one - just appending another link doesn't reliably override the
       // existing icon, and removing + re-adding forces the browser to refetch.
@@ -136,8 +238,8 @@ export function TenantProvider({ children }: { children: React.ReactNode }) {
       prevIcons.forEach((el) => el.remove());
       const link = document.createElement("link");
       link.rel = "icon";
-      link.type = href.startsWith("data:image/svg") ? "image/svg+xml" : "image/png";
-      link.href = href;
+      link.type = logo.startsWith("data:image/svg") ? "image/svg+xml" : "image/png";
+      link.href = logo;
       document.head.appendChild(link);
       restore = () => {
         link.remove();
@@ -149,265 +251,28 @@ export function TenantProvider({ children }: { children: React.ReactNode }) {
       document.title = prevTitle;
       restore?.();
     };
-  }, [phase]);
+  }, [brandName, logo]);
 
-  if (phase.step === "loading") return <Splash>Loading…</Splash>;
-  if (phase.step === "signedOut") return <LoginScreen />;
-  if (phase.step === "needCode")
-    return <BrandCodeScreen onJoined={() => setResolveNonce((n) => n + 1)} onSignOut={signOut} />;
+  const value = useMemo<TenantValue | null>(
+    () => ready && { userId: ready.userId, brand: ready.brand, profile: ready.profile, updateProfile, signOut },
+    [ready, updateProfile, signOut]
+  );
+
+  if (value) return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
+  if (phase.step === "loading") return <Splash trouble={trouble} onRetry={retry} />;
+  if (phase.step === "needCode" || (phase.step === "signedOut" && guest))
+    return (
+      <BrandCodeScreen
+        signedIn={!!session}
+        onJoined={retry}
+        onBack={() => (session ? void signOut() : setGuest(false))}
+      />
+    );
   if (phase.step === "notInvited") return <NotInvited email={phase.email} onSignOut={signOut} />;
-
   return (
-    <Ctx.Provider value={{ session: session!, brand: phase.brand, profile: phase.profile, updateProfile, signOut }}>
-      {children}
-    </Ctx.Provider>
-  );
-}
-
-function Splash({ children }: { children: React.ReactNode }) {
-  return (
-    <main className="flex h-[100dvh] items-center justify-center text-sm text-white/50">{children}</main>
-  );
-}
-
-/**
- * Login: enter an email, then either click the link OR type the 6-digit code
- * from the same email. The code path matters because corporate mail scanners
- * (Outlook / Microsoft Safe Links) pre-open the magic link and burn the
- * one-time token before the user clicks - a typed code can't be consumed that
- * way, so it works where the link doesn't.
- */
-function LoginScreen() {
-  const [email, setEmail] = useState("");
-  const [sent, setSent] = useState(false);
-  const [code, setCode] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  const send = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const addr = email.trim().toLowerCase();
-    if (!addr) return;
-    setBusy(true);
-    setError(null);
-    const { error } = await supabase.auth.signInWithOtp({
-      email: addr,
-      options: { emailRedirectTo: window.location.origin },
-    });
-    setBusy(false);
-    if (error) setError(error.message);
-    else setSent(true);
-  };
-
-  const verify = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const token = code.trim();
-    if (token.length < 6) return;
-    setBusy(true);
-    setError(null);
-    // On success onAuthStateChange fires and the provider takes over.
-    const { error } = await supabase.auth.verifyOtp({
-      email: email.trim().toLowerCase(),
-      token,
-      type: "email",
-    });
-    setBusy(false);
-    if (error) setError(error.message);
-  };
-
-  // For people whose company mail blocks the sign-in email outright: start an
-  // anonymous session, then the provider asks for a brand + team code.
-  const guest = async () => {
-    setBusy(true);
-    setError(null);
-    const { error } = await supabase.auth.signInAnonymously();
-    setBusy(false);
-    if (error) setError(error.message);
-  };
-
-  return (
-    <main className="flex h-[100dvh] items-center justify-center px-4">
-      <div className="w-full max-w-sm rounded-2xl border border-white/10 bg-gradient-to-b from-[#252b38] to-[#151922] p-6 text-center shadow-2xl">
-        <h1 className="text-2xl font-extrabold tracking-tight">
-          <span className="text-red-500">planning</span>
-          <span className="text-white">poker</span>
-        </h1>
-        {sent ? (
-          <>
-            <p className="mt-6 text-sm text-white/70">
-              We sent a link and a 6-digit code to <span className="font-semibold text-white">{email}</span>.
-              Click the link, or enter the code:
-            </p>
-            <form onSubmit={verify} className="mt-4 flex flex-col gap-3">
-              <input
-                autoFocus
-                inputMode="numeric"
-                autoComplete="one-time-code"
-                value={code}
-                onChange={(e) => setCode(e.target.value.replace(/\D/g, "").slice(0, 6))}
-                placeholder="123456"
-                className="w-full rounded-lg border border-white/10 bg-black/40 px-3 py-2.5 text-center text-lg tracking-[0.3em] outline-none focus:border-gold"
-              />
-              {error && <p className="text-xs text-red-400">{error}</p>}
-              <button
-                type="submit"
-                disabled={busy || code.length < 6}
-                className="w-full rounded-lg bg-gold py-3 font-extrabold text-black transition hover:brightness-110 active:scale-95 disabled:opacity-40"
-              >
-                {busy ? "Verifying…" : "Verify code"}
-              </button>
-              <button
-                type="button"
-                onClick={() => { setSent(false); setCode(""); setError(null); }}
-                className="text-xs text-white/45 underline transition hover:text-white"
-              >
-                use a different email
-              </button>
-            </form>
-          </>
-        ) : (
-          <form onSubmit={send} className="mt-6 flex flex-col gap-3">
-            <p className="text-sm text-white/50">Sign in with your work email.</p>
-            <input
-              type="email"
-              autoFocus
-              value={email}
-              onChange={(e) => setEmail(e.target.value)}
-              placeholder="you@company.com"
-              className="w-full rounded-lg border border-white/10 bg-black/40 px-3 py-2.5 text-center outline-none focus:border-gold"
-            />
-            {error && <p className="text-xs text-red-400">{error}</p>}
-            <button
-              type="submit"
-              disabled={busy || !email.trim()}
-              className="w-full rounded-lg bg-gold py-3 font-extrabold text-black transition hover:brightness-110 active:scale-95 disabled:opacity-40"
-            >
-              {busy ? "Sending…" : "Send sign-in email"}
-            </button>
-            <div className="mt-2 flex items-center gap-3 text-[11px] uppercase tracking-wider text-white/30">
-              <span className="h-px flex-1 bg-white/10" />
-              or
-              <span className="h-px flex-1 bg-white/10" />
-            </div>
-            <button
-              type="button"
-              onClick={guest}
-              disabled={busy}
-              className="w-full rounded-lg border border-white/10 bg-black/40 py-2.5 text-sm font-semibold text-white/80 transition hover:bg-black/60 active:scale-95 disabled:opacity-40"
-            >
-              Join with a team code
-            </button>
-            <p className="text-[11px] text-white/35">
-              No email needed — use the code your team shared with you.
-            </p>
-          </form>
-        )}
-      </div>
-    </main>
-  );
-}
-
-/**
- * Guest path: bind an anonymous session to a brand by its shared team code, for
- * users whose company mail never delivers the sign-in email. The code is checked
- * server-side by join_with_code (the code itself is never sent to the browser);
- * on a match the caller is bound to the brand and the provider re-resolves.
- */
-function BrandCodeScreen({ onJoined, onSignOut }: { onJoined: () => void; onSignOut: () => void }) {
-  const [brandId, setBrandId] = useState("");
-  const [code, setCode] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  const join = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const id = brandId.trim().toLowerCase();
-    const secret = code.trim();
-    if (!id || !secret) return;
-    setBusy(true);
-    setError(null);
-    const { data, error } = await supabase.rpc("join_with_code", {
-      p_brand_id: id,
-      p_code: secret,
-    });
-    setBusy(false);
-    if (error) {
-      setError(error.message);
-      return;
-    }
-    if (!data) {
-      setError("That team or code doesn't match. Check both and try again.");
-      return;
-    }
-    onJoined();
-  };
-
-  return (
-    <main className="flex h-[100dvh] items-center justify-center px-4">
-      <div className="w-full max-w-sm rounded-2xl border border-white/10 bg-gradient-to-b from-[#252b38] to-[#151922] p-6 text-center shadow-2xl">
-        <h1 className="text-2xl font-extrabold tracking-tight">
-          <span className="text-red-500">planning</span>
-          <span className="text-white">poker</span>
-        </h1>
-        <p className="mt-6 text-sm text-white/60">
-          Enter your team&rsquo;s name and the code they shared with you.
-        </p>
-        <form onSubmit={join} className="mt-4 flex flex-col gap-3">
-          <input
-            autoFocus
-            value={brandId}
-            onChange={(e) => setBrandId(e.target.value)}
-            placeholder="team"
-            autoCapitalize="none"
-            autoCorrect="off"
-            className="w-full rounded-lg border border-white/10 bg-black/40 px-3 py-2.5 text-center outline-none focus:border-gold"
-          />
-          <input
-            value={code}
-            onChange={(e) => setCode(e.target.value)}
-            placeholder="team code"
-            autoCapitalize="none"
-            autoCorrect="off"
-            className="w-full rounded-lg border border-white/10 bg-black/40 px-3 py-2.5 text-center tracking-wider outline-none focus:border-gold"
-          />
-          {error && <p className="text-xs text-red-400">{error}</p>}
-          <button
-            type="submit"
-            disabled={busy || !brandId.trim() || !code.trim()}
-            className="w-full rounded-lg bg-gold py-3 font-extrabold text-black transition hover:brightness-110 active:scale-95 disabled:opacity-40"
-          >
-            {busy ? "Joining…" : "Join table"}
-          </button>
-          <button
-            type="button"
-            onClick={onSignOut}
-            className="text-xs text-white/45 underline transition hover:text-white"
-          >
-            use email instead
-          </button>
-        </form>
-      </div>
-    </main>
-  );
-}
-
-/** Signed in, but the email isn't on any brand's invite list. */
-function NotInvited({ email, onSignOut }: { email: string; onSignOut: () => void }) {
-  return (
-    <main className="flex h-[100dvh] items-center justify-center px-4 text-center">
-      <div className="w-full max-w-sm rounded-2xl border border-white/10 bg-gradient-to-b from-[#252b38] to-[#151922] p-6 shadow-2xl">
-        <h2 className="text-lg font-extrabold">No table yet</h2>
-        <p className="mt-2 text-sm text-white/60">
-          <span className="text-white">{email}</span> isn&rsquo;t on a team&rsquo;s invite list. Ask
-          your admin to add you, then sign in again.
-        </p>
-        <button
-          onClick={onSignOut}
-          className="mt-5 rounded-lg bg-black/40 px-4 py-2 text-sm font-semibold text-white/80 transition hover:bg-black/60"
-        >
-          Sign out
-        </button>
-      </div>
-    </main>
+    <LoginScreen
+      onGuest={() => setGuest(true)}
+      onLinkSent={() => writeJson("local", RETURN_KEY, { path: window.location.pathname, at: Date.now() })}
+    />
   );
 }
