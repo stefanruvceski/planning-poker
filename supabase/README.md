@@ -20,8 +20,9 @@ between statements, each wrapped in its own `begin;` … `commit;`.
 | `0003` | presence on the server clock |
 | `0004` | guests with a team code |
 | `0005` | seats that survive a lost connection, safe tenants, quiet realtime |
+| `0006` | a harmless query for the keep-alive, so the free project isn't paused |
 
-Only `0005` may be run again. The older ones refuse once something newer is in
+Only `0005` and `0006` may be run again. The older ones refuse once something newer is in
 place: re-running `0001` used to hand every table to people who aren't signed in.
 Don't re-run the `seeds/` on a live project either - they overwrite the brand's
 teams and logo and move the listed emails to that brand.
@@ -83,7 +84,7 @@ its values are one change.
 - Closing the tab: freed after 20s, which is what makes a refresh invisible.
 - Walking back to the lobby: freed at once.
 
-There is no cron; whoever is at the table does the sweeping. Two things never
+No cron does the sweeping; whoever is at the table does. Two things never
 clean themselves up: rows of rooms nobody visits, and anonymous users.
 
 ## Checks

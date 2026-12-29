@@ -45,6 +45,7 @@ src/lib/tableLayout.ts     where seats and cards go (sizes pair with globals.css
 src/lib/stats.ts           average / consensus / counter; scoring.ts: the pot
 src/components/            PokerTable, Seat, PlayingCard, ChipStack, HandDeck, …
 src/app/room/[roomId]/     the table
+src/app/api/keep-alive/    the scheduled query that keeps Supabase from pausing
 supabase/                  migrations, seeds, SQL checks — see supabase/README.md
 ```
 
@@ -110,7 +111,9 @@ Not done yet:
 
 ## Deployment
 
-Vercel, framework auto-detected, no `vercel.json` needed. On the Supabase side, run any new file in `supabase/migrations` — the browser talks to Supabase directly, Vercel only serves static JS.
+Vercel, framework auto-detected. On the Supabase side, run any new file in `supabase/migrations` — the browser talks to Supabase directly; besides the static JS, Vercel only runs the keep-alive.
+
+**Keep-alive.** Supabase pauses a free project after a week with too few database queries, and asks for a few *every day*, not a few a week. `vercel.json` therefore calls `/api/keep-alive` every six hours (UTC, production only), which runs the read-only `keep_alive()` from migration 0006. It answers 502 when the query didn't run, so a broken one shows as failed under the project's Schedules in Vercel. It prevents a pause but can't undo one: a paused project has to be resumed in the Supabase dashboard.
 
 - Repo: `stefanruvceski/planning-poker` (private)
 - Vercel project: `stefans-projects-1fea5cda/planning-poker`
